@@ -39,25 +39,46 @@ enum SteamInstallPaths {
 }
 
 enum SteamInstallFiles {
+    // GLaDiOS 2026-12-27: share one record across the fields used by a library refresh.
+    /// Single-field callers only compute the field they need.
+    struct Snapshot {
+        private let state: SteamValue?
+
+        init(appID: Int, steamApps: URL) {
+            state = SteamInstallFiles.record(appID: appID, steamApps: steamApps)
+        }
+
+        var buildID: Int? { state?["buildid"]?.string.flatMap { Int($0) } }
+
+        var language: String? {
+            guard let language = state?["UserConfig"]?["language"]?.string, !language.isEmpty else { return nil }
+            return language.lowercased()
+        }
+
+        var betaKey: String? { state.flatMap(SteamInstallFiles.betaKey(in:)) }
+
+        var depots: Set<Int> {
+            guard let state else { return [] }
+            let keys = Array((state["InstalledDepots"]?.fields ?? [:]).keys) + Array((state["SharedDepots"]?.fields ?? [:]).keys)
+            return Set(keys.prefix(512).compactMap { Int($0) })
+        }
+    }
+
     /// The `buildid` the install record of an app states, or nil when there is
     /// no readable record.
     static func buildID(appID: Int, steamApps: URL) -> Int? {
-        guard let state = record(appID: appID, steamApps: steamApps) else { return nil }
-        return state["buildid"]?.string.flatMap { Int($0) }
+        Snapshot(appID: appID, steamApps: steamApps).buildID
     }
 
     /// The language the install record states (`UserConfig.language`), or nil.
     static func language(appID: Int, steamApps: URL) -> String? {
-        guard let state = record(appID: appID, steamApps: steamApps),
-              let language = state["UserConfig"]?["language"]?.string, !language.isEmpty else { return nil }
-        return language.lowercased()
+        Snapshot(appID: appID, steamApps: steamApps).language
     }
 
     /// The beta branch the install record names (`UserConfig.BetaKey`, as BCD's
     /// downloads and Valve's client write it), or nil for public.
     static func betaKey(appID: Int, steamApps: URL) -> String? {
-        guard let state = record(appID: appID, steamApps: steamApps) else { return nil }
-        return betaKey(in: state)
+        Snapshot(appID: appID, steamApps: steamApps).betaKey
     }
 
     /// The same, from a record already read (`AppState`).
@@ -70,9 +91,7 @@ enum SteamInstallFiles {
     /// The depots the install record holds: its own (`InstalledDepots`) and
     /// those shared from other apps (`SharedDepots`).
     static func depots(appID: Int, steamApps: URL) -> Set<Int> {
-        guard let state = record(appID: appID, steamApps: steamApps) else { return [] }
-        let keys = Array((state["InstalledDepots"]?.fields ?? [:]).keys) + Array((state["SharedDepots"]?.fields ?? [:]).keys)
-        return Set(keys.prefix(512).compactMap { Int($0) })
+        Snapshot(appID: appID, steamApps: steamApps).depots
     }
 
     /// The install size the record states (`SizeOnDisk`, bytes), or nil.
