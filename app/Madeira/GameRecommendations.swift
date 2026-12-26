@@ -185,7 +185,40 @@ enum GameRecommendations {
     }
 }
 
-extension GameRecommendationList {
+// Modified 2026-12-27 for GLaDiOS to index Steam library matches.
+/// Positions in the build's filtered rule array. A folder can beat an App ID
+/// if its rule comes first, even when both keys match different games.
+struct SteamRuleIndex {
+    private var byAppID: [Int: Int] = [:]
+    private var byFolder: [String: Int] = [:]
+
+    init?(_ rules: [GameRecommendationList.Rule]) {
+        guard rules.count > 1 else { return nil }
+        // Walk backwards so the earliest rule wins for every duplicate key.
+        for i in rules.indices.reversed() {
+            guard let match = rules[i].match else { continue }
+            for id in match.steamAppIDs { byAppID[id] = i }
+            for folder in match.steamFolders { byFolder[folder] = i }
+        }
+    }
+
+    func first(appID: Int?, folder: String?) -> Int? {
+        let idMatch = appID.flatMap { byAppID[$0] }
+        guard let folder, let folderMatch = byFolder[folder] else { return idMatch }
+        return min(idMatch ?? folderMatch, folderMatch)
+    }
+}
+
+// The standalone host also embeds this matcher with a rules-only list.
+private protocol SteamRuleIndexProvider {
+    var steamIndex: SteamRuleIndex? { get }
+}
+
+private extension SteamRuleIndexProvider {
+    var steamIndex: SteamRuleIndex? { nil }
+}
+
+extension GameRecommendationList: SteamRuleIndexProvider {
     /// The first rule that matches the game (see GameRecommendations.match).
     /// - programsIn: the programs (.exe files, as C:\ paths) in a library Steam game's install folder, or nil
     ///   (GameRecommendations.drivePrograms).
@@ -199,7 +232,11 @@ extension GameRecommendationList {
             // A library Steam game: its App ID, or its install folder right under
             // steamapps\common (not a batch file inside it).
             let installFolder = last == steamFolder ? steamFolder : nil
-            if let rec = rules.first(where: { rule in
+            if let steamIndex {
+                if let i = steamIndex.first(appID: steamAppID, folder: installFolder) {
+                    return rules[i].recommendation
+                }
+            } else if let rec = rules.first(where: { rule in
                 guard let match = rule.match else { return false }
                 if let steamAppID, match.steamAppIDs.contains(steamAppID) { return true }
                 if let installFolder, match.steamFolders.contains(installFolder) { return true }

@@ -1336,7 +1336,19 @@ struct GameRecommendationList {
     var version: Int
     var generated: String
     var origin: Origin
-    var rules: [Rule]
+    // GLaDiOS 2026-12-27: rebuild on replacements and in-place edits to a rule.
+    var rules: [Rule] {
+        didSet { steamIndex = SteamRuleIndex(rules) }
+    }
+    private(set) var steamIndex: SteamRuleIndex?
+
+    init(version: Int, generated: String, origin: Origin, rules: [Rule]) {
+        self.version = version
+        self.generated = generated
+        self.origin = origin
+        self.rules = rules
+        steamIndex = SteamRuleIndex(rules)
+    }
 
     /// No list at all (a build without its file, which the host checks rule out): nothing matches
     /// and nothing is written.
