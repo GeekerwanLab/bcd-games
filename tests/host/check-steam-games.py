@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 125hz
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
+# Modified 2026-12-27 for GLaDiOS. Check the prepared launch paths and Windows install fixtures.
 """Steam games in the library (app/Madeira/SteamGames.swift), on the host.
 
 1. Swift: compiles the production SteamGamesRules with Madeira Dock's production
@@ -36,6 +37,19 @@ def require(condition, label):
         failures += 1
 
 
+def method(source, name, *, keep_strings=False):
+    """Check the named Swift method, not a neighbouring launch path or a comment."""
+    code = re.sub(r'//[^\n]*|/\*.*?\*/|""".*?"""|("(?:[^"\\\n]|\\.)*")',
+                  lambda m: m[1] if keep_strings and m[1] else '', source, flags=re.S)
+    match = re.search(r'^    (?:private )?func ' + re.escape(name) + r'\([^\n]*\{\n(.*?)^    \}', code, re.M | re.S)
+    return match[1] if match else ''
+
+
+def ordered(source, *steps):
+    positions = [source.find(step) for step in steps]
+    return positions[0] >= 0 and all(a < b for a, b in zip(positions, positions[1:]))
+
+
 games = (app / 'SteamGames.swift').read_text()
 owned_source = (app / 'SteamOwnedLibrary.swift').read_text()
 fetcher = (app / 'SwiftSteam/Library/SteamLibraryFetcher.swift').read_text()
@@ -45,7 +59,8 @@ project = (root / 'app/Madeira.xcodeproj/project.pbxproj').read_text()
 rules = games[games.index('// MARK: - Rules'):games.index('// MARK: - Model')]
 
 # ------------------------------------------------------------------ static
-require(games.startswith('// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright 2026 125hz\n'
+require(games.startswith('// Modified for GLaDiOS: application display text only.\n'
+                         '// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright 2026 125hz\n'
                          '// Madeira Converter Exception: see LICENSE-EXCEPTION.md\n'),
         'SteamGames.swift: GPL-3.0-or-later, Copyright 2026 125hz, Converter Exception')
 require('/* SteamGames.swift in Sources */,' in project and 'path = "SteamGames.swift"' in project,
@@ -63,10 +78,12 @@ require('SteamGamesSection' not in games + library and 'SteamGameSheet' not in g
 require('MadeiraDock.games(drive: drive)' in games and 'let drive = MadeiraDock.drive' in games,
         "the section lists exactly what Dock's own discovery finds")
 require(games.count('startDock(') == 0, 'the games model never starts Dock itself: Play is the library engine')
-# A finished download: the game becomes a library entry.
-run_body = owned_source[owned_source.index('    private func run(_ appID: Int) async {'):]
-run_body = run_body[:run_body.index('\n    }\n')]
-require(run_body.index('try await downloader.install(') < run_body.index('LibraryModel.shared.upsertSteam(') < run_body.index('} catch {'),
+# The inner catch may retry a Mac transfer. Only a completed install leaves that loop normally.
+run_body = method(owned_source, 'run')
+require(run_body.count('LibraryModel.shared.upsertSteam(') == 1
+        and ordered(run_body, 'folder = try await downloader.install(', '\n                    break\n',
+                    '\n                } catch {', 'else { throw error }', '\n            downloads[appID] = nil',
+                    '\n            LibraryModel.shared.upsertSteam(', 'outcome = .completed', '\n        } catch {'),
         'a finished download (record written) gets its library entry; a failed or paused one does not')
 require('LibraryModel.shared.removeSteam(appID: game.id)' in owned_source[owned_source.index('func uninstall(_ game: DockGame)'):],
         "Uninstall removes the game's library entry with its files")
@@ -93,22 +110,27 @@ save_body = library[library.index('    func save(_ entry: LibraryEntry) {'):libr
 require('next.firstIndex(where: { entry.steamAppID != nil && $0.steamAppID == entry.steamAppID })' in save_body and
         'entry.bits = next[i].bits; entry.steamMetadataInstall = next[i].steamMetadataInstall' in save_body,
         "a Steam game keeps one entry, and a details page saved later keeps the card's newer format")
-launch = content_view[content_view.index('private func launchLibraryEntry('):content_view.index('private func runWineFullSequence(')]
+launch = method(content_view, 'launchLibraryEntry')
 require('if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {' in launch and
         'startDock(game, compactPool: MadeiraDockModel.shared.compactPool, profile: entry)' in launch,
         "Play on a Steam game's Game details page starts it through Madeira Dock with its own profile")
 # "Start with: The game" (SteamDirectStart): the program from Steam's launch configuration or the
 # Program picker starts like any library game, without Dock, a sign-in transfer or a client.
-direct = launch[launch.index('if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {'):]
-require(direct.index('startDock(') < direct.index('guard entry.steamProgram?.isEmpty == false else {') <
-        direct.index('LibraryModel.executable(entry.launchRelativePath)') < direct.index('entry.configureLaunch()') <
-        direct.index('runWineFullSequence(profile: entry)'),
+start = method(content_view, 'startLibraryEntry')
+prepared = method(content_view, 'startPreparedLibraryEntry')
+require(ordered(launch, 'startDock(', 'guard entry.steamProgram?.isEmpty == false else {', '\n        startLibraryEntry(entry)')
+        and ordered(start, 'LibraryModel.executable(entry.launchRelativePath)', '\n        startPreparedLibraryEntry(ready)')
+        and ordered(prepared, 'entry.configureLaunch()', 'runWineFullSequence(profile: entry)'),
         '"The game": no program chosen, no start; otherwise the program is checked inside drive_c and started as a library game')
-require('writeHandoff' not in direct[direct.index('guard entry.steamProgram'):] and 'credentialsForDock' not in launch,
+direct = launch + start + prepared
+require('writeHandoff' not in direct and 'credentialsForDock' not in direct,
         '"The game" hands no sign-in to anything')
-dock_start = content_view[content_view.index('private func startDock('):]
-dock_start = dock_start[:dock_start.index('\n    }\n') + 6]
-require('if let profile { library.begin(profile, dock: game) }' in dock_start and 'runWineFullSequence(profile: profile)' in dock_start,
+dock_start = method(content_view, 'startDock')
+dock_prepared = method(content_view, 'startPreparedDock')
+require(ordered(dock_start, 'startPreparedDock(game, compactPool:compactPool, profile:originalProfile,', 'play()')
+        and ordered(dock_prepared, 'profile = BCDLocalFXLive.session(originalProfile.matchingPanel()',
+                    'if let profile { library.begin(profile, dock: game) }', 'beginRecordedSession(originalProfile)',
+                    'runWineFullSequence(profile: profile,'),
         "a Steam game's session takes its display, overlay and control settings")
 configure = library[library.index('    func configureLaunch() {'):]
 configure = configure[:configure.index('\n    }\n')]
@@ -130,8 +152,7 @@ workdir = bridge[bridge.index('const char *launch_workdir = getenv("MADEIRA_WORK
 workdir = workdir[:workdir.index('} else if (strchr(madeira_exe')]
 require('unsetenv("MADEIRA_WORKDIR");' in workdir and '!strstr(launch_workdir, "..")' in workdir and 'chdir(unix_dir)' in workdir,
         "bridge: Steam's working folder applies to one launch, only as a C: folder of the prefix")
-apply = library[library.index('    func applyEnvironment() {'):]
-apply = apply[:apply.index('\n    }\n')]
+apply = method(library, 'applyEnvironment', keep_strings=True)
 require('if let cpuCount, (1..<64).contains(cpuCount) { setenv("MADEIRA_CPU_COUNT"' in apply and
         'if let anisotropyLimit, [1, 2, 4, 8].contains(anisotropyLimit) { setenv("DXMT_D9_ANISO_LIMIT"' in apply and
         'else { unsetenv("MADEIRA_CPU_COUNT") }' in apply and 'else { unsetenv("DXMT_D9_ANISO_LIMIT") }' in apply,
@@ -159,6 +180,33 @@ import Glibc
 #else
 import Darwin
 #endif
+// The synthetic app records here are Windows-only. Never scan a real Mac installation.
+enum DeckMacBundle { enum Architecture: Equatable, Sendable {} }
+enum DeckMacPorts {
+    static func supported(_ info: SteamAppInfo) -> [DeckMacGame.Build] { [] }
+    static func matches(_ state: SteamValue, appID: Int, folder: String) -> Bool {
+        precondition(state["iDeckPlatform"] == nil)
+        return false
+    }
+}
+struct DeckMacOffer: Hashable, Codable, Sendable {
+    init?(_ info: SteamAppInfo) { precondition(info.oslist == "windows"); return nil }
+}
+extension SteamAppInfo {
+    var deckMacDepotIDs: [Int] { [] }
+    func deckMacBuild(_ supported: [DeckMacGame.Build]) -> DeckMacGame.Build? { nil }
+}
+enum DeckMacPacks {
+    static let field = "iDeckMacPacks"
+    struct Build { let appID = 0 }
+    static let build = Build()
+}
+enum DeckMacInstall {
+    static func scan(_ state: SteamValue, in directory: URL) -> DeckMacBundle.Architecture? { fatalError("Unexpected Mac scan") }
+}
+enum DeckMacStorage {
+    static func allocated(_ record: SteamValue, apps: URL) -> Int64? { fatalError("Unexpected Mac storage") }
+}
 enum SteamSignIn {
     static func flag(_ name: String, default fallback: Bool) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
 }
@@ -507,6 +555,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-steam-games-') as tmp:
     build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-o', str(exe),
                             str(tmp / 'stubs.swift'), str(tmp / 'dock.swift'), str(tmp / 'rules.swift'),
                             str(tmp / 'checks.swift'), str(tmp / 'owned.swift'), str(app / 'SteamKeyValues.swift'),
+                            str(root / 'app/GLaDiOS/Core/DeckMacGame.swift'),
                             str(app / 'SteamInstall.swift'), str(app / 'ExternalStorage.swift'), str(app / 'SwiftSteam/Library/SteamAppInfo.swift')],
                            capture_output=True, text=True)
     require(build.returncode == 0, 'production Steam games rules and Dock discovery compile on the host')

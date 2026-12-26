@@ -52,6 +52,12 @@ def block(source, start, end):
     return source[i:source.index(end, i) + len(end)]
 
 
+def method(source, declaration):
+    """Ignore documentation and commented-out calls when checking the launch sequence."""
+    body = block(source, '    ' + declaration, '\n    }\n')
+    return '\n'.join(line for line in body.splitlines() if not line.lstrip().startswith('//'))
+
+
 # The lists, as the app reads them (GameRecommendationsList.swift): recommended/recommendations.json,
 # its rules in order (the first rule that matches a game wins).
 recs_path = root / 'recommended/recommendations.json'
@@ -510,16 +516,29 @@ for _key in ('MADEIRA_POOL_LAZY_WINDOWS', 'MADEIRA_FEX_CALLRET_RESERVE_KB', 'MAD
     assert _rows == sorted([i for i, w in R631.items() if any(_key in l for l, _ in w)] + _NIGHT), (_key, _rows)
 assert 'ConfigOption(key: "low-graphics-tip"' in catalog and '"Windows, display & input"' in catalog.split('ConfigOption(key: "low-graphics-tip"')[1].split('\n')[0]
 assert 'static let key = "low-graphics-tip"' in apply_src and 'enum BCDGraphicsTip' in apply_src
-# The tip comes before the start: every start of BCD's interface goes through begin(), the front end shows it, OK starts the game.
+# Windows starts go through begin(): the front end shows the tip and OK starts the game.
 _live = (app / 'BCDLiveStore.swift').read_text()
 _front = (app / 'BCDLiveFrontEnd.swift').read_text()
-_start = _live[_live.index('    private func start(_ game: BCDGame) {'):_live.index('    /// A start: a heavy game\'s one-time graphics tip first')]
-# round 632: itch.io's and EA's starts (itchPlayEntry, eaPlayEntry) go through begin() too, as GOG's and Epic's (check-bcd-live.py names each)
-# Porthole port, item 13: the experimental Amazon Games store's (amazonPlayEntry) too: seven
-assert _start.count('begin(entry, launch)') == 7 and 'launch(entry)' not in _start.replace('begin(entry, launch)', ''), _start
+_start = method(_live, 'private func start(_ game: BCDGame) {')
+# The GLaDiOS store set omits itch.io. Check each remaining route separately.
+_stores = ('gog', 'epic', 'ea', 'amazon')
+for _store in _stores:
+    assert f'if let entry = {_store}PlayEntry(game) {{ begin(entry, launch); return }}' in _start, _store
+_local = block(_start, 'case .local(let id)?:', 'case .steam(let appID)?:')
+_steam = block(_start, 'case .steam(let appID)?:', 'case nil:')
+assert _local.count('begin(entry, launch)') == _steam.count('begin(entry, launch)') == 1
+assert _start.count('begin(entry, launch)') == len(_stores) + 2
+# Only an installed Mac port skips the Windows graphics tip and SteamPlayCheck.
+_mac = '''if DeckMacPorts.installed(installed, owned: SteamOwnedLibrary.shared.game(appID)) {
+                launch(entry)
+                return
+            }'''
+assert _steam.index(_mac) < _steam.index('SteamPlayCheck.blocker(entry)') < _steam.index('begin(entry, launch)')
+assert not re.search(r'\blaunch\s*\??\s*\(', _start.replace(_mac, '', 1)), _start
 assert 'if BCDGraphicsTip.due(entry) {' in _live and 'BCDGraphicsTip.markShown(entry)' in _live and 'launch?(entry)' in _live
 assert '.alert(BCDGraphicsTip.title, isPresented:' in _front and 'Button("OK") { live.graphicsTipAnswered() }' in _front
-assert 'Very Low' in apply_src and 'AMD FSR' in apply_src and 'set it to Performance.' in apply_src and '30 FPS' in apply_src
+_tip = block(block(apply_src, 'enum BCDGraphicsTip {', '\n}\n'), 'static let message = ', '\n\n')
+assert '优先选择「极低」' in _tip and 'AMD FSR，请选择「性能」模式' in _tip and '30 FPS' in _tip
 assert list(presets) == ['rdr2-steam', 'rdr2-other', 'gta5e-steam', 'gta5e-other', 'gta5l-steam', 'gta5l-other', 'ghost-of-tsushima', 'god-of-war',
                          'horizon-zero-dawn', 'horizon-forbidden-west', 'ratchet-clank-rift-apart', 'crysis-remastered',
                          'crysis-2-remastered', 'crysis-3-remastered', 'msfs-2024', 'counter-strike-2', 'warcraft-2-bne',
@@ -854,7 +873,7 @@ for ident, p in presets.items():
         assert 'Madeira' not in line, (ident, line)
 header = block(profiles, '        if lines.isEmpty { lines = [', ']')
 assert 'Madeira' not in header and '# BCD settings for' in header, header
-print('PASS: forty-six lists in order, each starting "# BCD\'s recommended settings for", no key twice, every non-env key in '
+print(f'PASS: {len(presets)} lists at this stage, each starting "# BCD\'s recommended settings for", no key twice, every non-env key in '
       'the settings catalog, no Social Club DLL lines, "Madeira" in no line, title or GameProfile header')
 
 # Night round 2026-11-11 (the lead's list v56): the new rows are pinned here (with their match), then taken out of `presets` and `recs`; the lines and
@@ -2558,8 +2577,11 @@ assert 'for program in match.programs where program.steam != false {' in match
 save = block(library, '    func save(_ entry: LibraryEntry) {', '\n    }\n')
 assert save.index('let isNew = !next.contains { $0.id == entry.id || (entry.steamAppID != nil && $0.steamAppID == entry.steamAppID) }') \
     < save.index('GameRecommendations.prepare(&entry, new: isNew)') < save.index('persist(next)')
-init = block(library, '    private init() {', '\n    }\n')
-assert init.index('resetPhoneResolution()') < init.index('applyRecommendations()')
+init = method(library, 'private init() {')
+# Match automatic resolutions to the current panel before applying recommendations.
+assert 'resetPhoneResolution()' not in init
+assert (init.index('entries = doc.entries.map { $0.matchingPanel() }')
+        < init.index('\n        applyRecommendations()\n') < init.index('RecommendationsSource.start('))
 apply_all = block(library, '    private func applyRecommendations() {', '\n    }\n')
 assert 'guard !readOnly' in apply_all and 'GameRecommendations.prepare(&next[i])' in apply_all and 'persist(next)' in apply_all
 # Wave 3 (2026-10-19): the classic Game details page (its first sight, Reset to Recommended and Remove), the classic
@@ -2574,10 +2596,18 @@ launch = block(content, '    private func launchLibraryEntry(_ entry: LibraryEnt
 prepare = 'if GameRecommendations.prepare(&entry, new: isNew) { library.save(entry) }'
 assert launch.index(prepare) < launch.index('startLibraryEntry(entry)')
 assert launch.index(prepare) < launch.index('profile: entry')
-start_library = block(content, '    private func startLibraryEntry(_ entry: LibraryEntry) {', '\n    }\n')
-assert 'BCDLaunch.applyLibrary(entry, sessionLog: false)' in start_library
-start_dock = block(content, '    private func startDock(', '\n    }\n')
-assert 'BCDLaunch.applyLibrary(profile, sessionLog: false)' in start_dock
+start_library = method(content, 'private func startLibraryEntry(_ entry: LibraryEntry) {')
+assert start_library.index('let ready = entry') < start_library.index('\n        startPreparedLibraryEntry(ready)\n')
+prepared_library = method(content, 'private func startPreparedLibraryEntry(')
+assert (prepared_library.index('var entry = prepared.matchingPanel()')
+        < prepared_library.index('BCDLaunch.applyLibrary(entry, sessionLog: false)')
+        < prepared_library.index('runWineFullSequence(profile: entry)'))
+start_dock = method(content, 'private func startDock(')
+assert (start_dock.index('let play = { startPreparedDock(game, compactPool:compactPool, profile:originalProfile,')
+        < start_dock.index('\n            play()\n'))
+prepared_dock = method(content, 'private func startPreparedDock(')
+assert (prepared_dock.index('profile = BCDLocalFXLive.session(originalProfile.matchingPanel(),')
+        < prepared_dock.index('BCDLaunch.applyLibrary(profile, sessionLog: false)'))
 for name in ('GameRecommendations.swift', 'GameRecommendationsApply.swift'):
     assert project.count(f'/* {name} in Sources */') == 2, name   # PBXBuildFile and the Sources phase
     assert project.count(f'/* {name} */') == 3, name              # fileRef, PBXFileReference and the group
@@ -3103,8 +3133,9 @@ check(R.recommendation(windowsPath: #"C:\Games\Foo\foo.exe"#, steamAppID: nil)?.
       && R.recommendation(windowsPath: steam + #"\Portal 2"#, steamAppID: 620)?.id == "standard", "every other game: the standard list")
 check(R.recommendation(windowsPath: "", steamAppID: nil) == nil && R.recommendation(windowsPath: "C:\\", steamAppID: nil) == nil,
       "a path that names nothing has none")
-check(R.note(R.standard).contains("standard settings: 1 config line.") && R.note(R.standard, home: true) == R.note(R.standard)
-      && R.question(R.standard).contains("standard settings"), R.note(R.standard))
+check(R.note(R.standard).contains("标准设置，共 1 条配置。") && R.note(R.standard, home: true) == R.note(R.standard)
+      && R.question(R.standard).contains("标准设置替换当前游戏配置")
+      && R.question(R.standard).contains("手动修改的内容会丢失"), R.note(R.standard))
 
 // First sight, the player's changes, newer lists and Reset to Recommended.
 let key = "madeira.recommended.applied"
