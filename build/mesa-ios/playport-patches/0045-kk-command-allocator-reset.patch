@@ -1,0 +1,89 @@
+Subject: [PATCH 45/47] kosmickrisp: safely reset MTL4CommandAllocator and trim idle pool objects
+SPDX-License-Identifier: MIT
+
+Keep each MTL4CommandAllocator attached to its command buffer across
+end_recording() instead of returning un-reset memory immediately while GPU
+work may still read it. Call mtl_command_allocator_reset() only on
+command buffer reset/destroy and in kk_ResetCommandPool (after Vulkan's
+GPU-completion guarantee), and release idle allocators and command buffers
+in kk_TrimCommandPool to stop monotonic DefaultMallocZone growth.
+
+---
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index d9a88b6..cbd1235 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -63,7 +63,8 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    util_dynarray_clear(&cmd->ts_stage_map);
+ }
+ 
+-/* Ends Metal command buffer recording and returns allocator to pool for reuse */
++/* Ends Metal command buffer recording. Keep the allocator attached until the
++ * command buffer is reset or destroyed so the GPU never reads reset memory. */
+ static void
+ end_recording(struct kk_cmd_buffer *cmd)
+ {
+@@ -72,8 +73,6 @@ end_recording(struct kk_cmd_buffer *cmd)
+ 
+    cs_end(cmd);
+    mtl_end_command_buffer(cmd->metal.cmd_buf);
+-   kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
+-   cmd->metal.allocator = NULL;
+ }
+ 
+ static void
+@@ -88,6 +87,11 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
++   if (cmd->metal.allocator) {
++      mtl_command_allocator_reset(cmd->metal.allocator);
++      kk_cmd_pool_return_allocator(pool, cmd->metal.allocator);
++      cmd->metal.allocator = NULL;
++   }
+    if (cmd->metal.cmd_buf)
+       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
+    cmd->metal.cmd_buf = NULL;
+@@ -168,8 +172,15 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
+-   /* Ensure closed command buffer so we can start it again */
++   /* Ensure closed command buffer so we can start it again. Per Vulkan spec,
++    * reset only runs once the GPU has finished executing this command buffer. */
+    end_recording(cmd);
++   if (cmd->metal.allocator) {
++      mtl_command_allocator_reset(cmd->metal.allocator);
++      kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd),
++                                   cmd->metal.allocator);
++      cmd->metal.allocator = NULL;
++   }
+    kk_cmd_release_resources(dev, cmd);
+ 
+    cmd->uploader.bo = NULL;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index e2c2fc8..a6c04e5 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -200,6 +200,13 @@ kk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+ 
+    if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
+       kk_cmd_pool_release_mtl_objects(pool);
++   } else {
++      /* Per Vulkan spec all command buffers from this pool have completed GPU
++       * execution, so resetting every pooled allocator is safe. */
++      util_dynarray_foreach(&pool->metal.free_allocators,
++                            mtl_command_allocator *, allocator) {
++         mtl_command_allocator_reset(*allocator);
++      }
+    }
+ 
+    return VK_SUCCESS;
+@@ -213,6 +220,7 @@ kk_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
+ 
+    vk_command_pool_trim(&pool->vk, flags);
+    kk_cmd_pool_destroy_bos(pool);
++   kk_cmd_pool_release_mtl_objects(pool);
+ }
+ 
+ void

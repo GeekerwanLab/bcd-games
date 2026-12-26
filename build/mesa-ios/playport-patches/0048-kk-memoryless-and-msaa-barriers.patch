@@ -1,0 +1,885 @@
+Subject: [PATCH 48/50] kosmickrisp: support opt-in MTLStorageModeMemoryless and
+ guard MSAA barriers
+
+SPDX-License-Identifier: MIT
+
+Add opt-in MADEIRA_KK_MEMORYLESS=1 support for VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT
+using MTLStorageModeMemoryless and VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT
+(default 0). First version allows MSAA color and single-sample depth/stencil
+only, evaluates raw pCreateInfo->usage before MSAA SAMPLED_BIT rewriting,
+guards against align_B == 0, skips mtl_handle_input/gpuResourceID, excludes
+Memoryless from MTLResidencySet, forbids Load/Store/StoreAndMultisampleResolve,
+and avoids blindly splitting MSAA render passes on unrelated barriers when
+MADEIRA_KK_LIGHT_BARRIERS is enabled.
+
+diff --git a/src/kosmickrisp/bridge/mtl_device.h b/src/kosmickrisp/bridge/mtl_device.h
+index 573a9b9..da69d5f 100644
+--- a/src/kosmickrisp/bridge/mtl_device.h
++++ b/src/kosmickrisp/bridge/mtl_device.h
+@@ -65,6 +65,9 @@ struct mtl_size mtl_sparse_tile_count(mtl_device *device,
+                                       struct mtl_size tile_size);
+ 
+ /* Resource creation */
++bool mtl_memoryless_enabled(void);
++mtl_texture *mtl_new_memoryless_texture_with_descriptor(
++   mtl_device *device, const struct kk_image_layout *layout);
+ mtl_buffer *mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                               uint64_t size_B);
+ mtl_command_allocator *mtl_new_command_allocator(mtl_device *device);
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index 07fdf6d..cfa58a2 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -14,6 +14,27 @@
+ #include <Metal/MTLCaptureManager.h>
+ #include <Metal/MTLDevice.h>
+ 
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++static pthread_once_t g_memoryless_once = PTHREAD_ONCE_INIT;
++static int g_memoryless_enabled = 0;
++
++static void
++kk_memoryless_init(void)
++{
++   const char *env = getenv("MADEIRA_KK_MEMORYLESS");
++   g_memoryless_enabled = (env && strcmp(env, "1") == 0) ? 1 : 0;
++}
++
++bool
++mtl_memoryless_enabled(void)
++{
++   pthread_once(&g_memoryless_once, kk_memoryless_init);
++   return g_memoryless_enabled != 0;
++}
++
+ /* Device creation */
+ mtl_device *
+ mtl_device_create()
+@@ -354,6 +375,20 @@
+ }
+ 
+ /* Resource creation */
++mtl_texture *
++mtl_new_memoryless_texture_with_descriptor(mtl_device *device,
++                                           const struct kk_image_layout *layout)
++{
++   @autoreleasepool {
++      id<MTLDevice> dev = (id<MTLDevice>)device;
++      MTLTextureDescriptor *descriptor =
++         [mtl_new_texture_descriptor(layout) autorelease];
++      descriptor.storageMode = MTLStorageModeMemoryless;
++      descriptor.usage = MTLTextureUsageRenderTarget;
++      return (mtl_texture *)[dev newTextureWithDescriptor:descriptor];
++   }
++}
++
+ mtl_buffer *
+ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void* ptr,
+                                   uint64_t size_B)
+diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
+index fc28a9d..ca122cc 100644
+--- a/src/kosmickrisp/bridge/mtl_types.h
++++ b/src/kosmickrisp/bridge/mtl_types.h
+@@ -82,6 +82,8 @@ enum mtl_resource_options {
+                                       << MTL_RESOURCE_STORAGE_MODE_SHIFT,
+    MTL_RESOURCE_STORAGE_MODE_PRIVATE = MTL_STORAGE_MODE_PRIVATE
+                                        << MTL_RESOURCE_STORAGE_MODE_SHIFT,
++   MTL_RESOURCE_STORAGE_MODE_MEMORYLESS = MTL_STORAGE_MODE_MEMORYLESS
++                                          << MTL_RESOURCE_STORAGE_MODE_SHIFT,
+    MTL_RESOURCE_TRACKING_MODE_DEFAULT =
+       MTL_HAZARD_TRACKING_MODE_DFEAULT
+       << MTL_RESOURCE_HAZARD_TRACKING_MODE_SHIFT,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_device.c b/src/kosmickrisp/bridge/stubs/mtl_device.c
+index 9e9ea28..494c1ab 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_device.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_device.c
+@@ -156,6 +156,19 @@ mtl_sparse_tile_count(mtl_device *device, struct kk_image_layout *layout,
+ }
+ 
+ /* Resource creation */
++bool
++mtl_memoryless_enabled(void)
++{
++   return false;
++}
++
++mtl_texture *
++mtl_new_memoryless_texture_with_descriptor(mtl_device *device,
++                                           const struct kk_image_layout *layout)
++{
++   return NULL;
++}
++
+ mtl_buffer *
+ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
+                                   uint64_t size_B)
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 4e3cbbb..38c29a0 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -96,6 +96,11 @@ fail_heap:
+ void
+ kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
+ {
++   if (bo->is_lazy) {
++      FREE(bo);
++      return;
++   }
++
+    /* We may only have a mapped buffer, for example if the memory was imported
+     * from a host pointer */
+    if (bo->mtl_handle)
+@@ -169,6 +174,8 @@ kk_bo_unmap(struct kk_device *dev, struct kk_bo *bo, void *addr, bool reserved)
+ void
+ kk_bo_set_label(struct kk_bo *bo, const char *label)
+ {
++   if (bo->is_lazy)
++      return;
+    if (bo->mtl_handle)
+       mtl_heap_set_label(bo->mtl_handle, label);
+    if (bo->map)
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index d1590b9..2f4c8a9 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -23,6 +23,7 @@ struct kk_bo {
+    uint64_t size_B;
+    uint64_t gpu; // GPU address
+    void *cpu;    // CPU address
++   bool is_lazy;
+ };
+ 
+ struct kk_ptr {
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index ccd9820..ad4730e 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -81,10 +81,17 @@ kk_GetDeviceBufferMemoryRequirements(
+       pdev, pInfo->pCreateInfo->size, pInfo->pCreateInfo->usage,
+       pInfo->pCreateInfo->flags);
+ 
++   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
++   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++      if (pdev->mem_types[i].propertyFlags &
++          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
++         memory_types &= ~BITFIELD_BIT(i);
++   }
++
+    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
+       .size = align64(pInfo->pCreateInfo->size, alignment),
+       .alignment = alignment,
+-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
++      .memoryTypeBits = memory_types,
+    };
+ 
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+@@ -163,6 +170,9 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
+    VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
+    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+ 
++   if (mem->bo->is_lazy)
++      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
+    if (mem->bo->mtl_handle) {
+       buffer->metal.handle = mtl_new_buffer_with_length(
+          mem->bo->mtl_handle, buffer->vk.size, info->memoryOffset);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 2855486..fa973c5 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -335,6 +335,12 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+ {
+    /* If we are inside render, we need to force a restart later */
+    if (cmd->metal.render) {
++      if (cmd->state.gfx.render.has_memoryless_att) {
++         static uint32_t warned = 0u;
++         if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
++            fprintf(stderr,
++                    "[kk-memoryless] warning: forced split on memoryless pass\n");
++      }
+       kk_apply_attachment_store_ops(cmd, true);
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+@@ -453,6 +459,47 @@ kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd, uint64_t addr)
+  * attachment memory. Meaning there was no write to the attachment and therefore
+  * no split is needed.
+  */
++static bool
++kk_barrier_touches_attachment(const struct kk_rendering_state *render,
++                              VkImage img)
++{
++   VK_FROM_HANDLE(kk_image, target, img);
++   if (!target)
++      return false;
++
++   for (uint32_t i = 0; i < render->color_att_count; i++) {
++      if (render->color_att[i].iview &&
++          render->color_att[i].iview->vk.image == &target->vk)
++         return true;
++      if (render->color_att[i].resolve_iview &&
++          render->color_att[i].resolve_iview->vk.image == &target->vk)
++         return true;
++   }
++   if (render->depth_att.iview &&
++       render->depth_att.iview->vk.image == &target->vk)
++      return true;
++   if (render->stencil_att.iview &&
++       render->stencil_att.iview->vk.image == &target->vk)
++      return true;
++   return false;
++}
++
++static bool
++kk_barrier_affects_render_pass(const struct kk_cmd_buffer *cmd,
++                               const VkDependencyInfo *dep)
++{
++   if (dep->memoryBarrierCount > 0)
++      return true;
++
++   const struct kk_rendering_state *render = &cmd->state.gfx.render;
++   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
++      if (kk_barrier_touches_attachment(render,
++                                        dep->pImageMemoryBarriers[i].image))
++         return true;
++   }
++   return false;
++}
++
+ static bool
+ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
+                                   const VkDependencyInfo *dep)
+@@ -474,19 +521,29 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
+    struct kk_rendering_state *render = &cmd->state.gfx.render;
+    const bool has_ds =
+       render->depth_att.iview != NULL || render->stencil_att.iview != NULL;
++   const bool light = mtl_light_barriers_enabled();
++   const bool has_global = dep->memoryBarrierCount > 0;
+ 
+    VkAccessFlags2 src = 0, dst = 0;
+    for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
+       src |= dep->pMemoryBarriers[i].srcAccessMask;
+       dst |= dep->pMemoryBarriers[i].dstAccessMask;
+    }
+-   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
+-      src |= dep->pBufferMemoryBarriers[i].srcAccessMask;
+-      dst |= dep->pBufferMemoryBarriers[i].dstAccessMask;
++   if (!light || has_global) {
++      for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
++         src |= dep->pBufferMemoryBarriers[i].srcAccessMask;
++         dst |= dep->pBufferMemoryBarriers[i].dstAccessMask;
++      }
+    }
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+-      src |= dep->pImageMemoryBarriers[i].srcAccessMask;
+-      dst |= dep->pImageMemoryBarriers[i].dstAccessMask;
++      const VkImageMemoryBarrier2 *imb = &dep->pImageMemoryBarriers[i];
++      if (!light || has_global ||
++          kk_barrier_touches_attachment(render, imb->image) ||
++          (imb->srcAccessMask & (VK_ACCESS_2_SHADER_WRITE_BIT |
++                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))) {
++         src |= imb->srcAccessMask;
++         dst |= imb->dstAccessMask;
++      }
+    }
+ 
+    if (src & any_write_access)
+@@ -595,12 +652,19 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+    const bool alias = cmd->uses_heap || cmd->uses_occlusion;
+ 
+    if (cmd->metal.render) {
+-      /* Multisample attachments require render pass split always. Then based on
+-       * the barrier and if we are using depth/stencil or not, we may have to
+-       * break the render pass. See comment in kk_barrier_requires_encoder_split
+-       */
+-      if (cmd->state.gfx.render.samples > 1 ||
++      /* With MADEIRA_KK_LIGHT_BARRIERS enabled, avoid blindly splitting MSAA
++       * render passes on unrelated buffer/external image barriers. */
++      const bool msaa_split =
++         cmd->state.gfx.render.samples > 1 &&
++         (!light || kk_barrier_affects_render_pass(cmd, pDependencyInfo));
++      if (msaa_split ||
+           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
++         if (cmd->state.gfx.render.has_memoryless_att) {
++            static uint32_t warned = 0u;
++            if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
++               fprintf(stderr,
++                       "[kk-memoryless] warning: forced split on memoryless pass\n");
++         }
+          kk_apply_attachment_store_ops(cmd, true);
+          cs_end(cmd);
+          cs_start_render(cmd);
+@@ -1053,6 +1117,12 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
+ {
+    bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
+       attachment, rendering_to_whole_framebuffer, aspect);
++
++   if (attachment->is_memoryless) {
++      return renderpass_resolve ? MTL_STORE_ACTION_MULTISAMPLE_RESOLVE
++                                : MTL_STORE_ACTION_DONT_CARE;
++   }
++
+    force_store |=
+       attachment->resolve_mode != VK_RESOLVE_MODE_NONE && !renderpass_resolve;
+ 
+@@ -1124,14 +1194,14 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
+ 
+    if (render->depth_att.iview) {
+       if (depth_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
+-          ds_force_ms_store)
++          ds_force_ms_store && !render->depth_att.is_memoryless)
+          depth_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
+ 
+       mtl_render_set_depth_store_action(encoder, depth_store_action);
+    }
+    if (render->stencil_att.iview) {
+       if (stencil_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
+-          ds_force_ms_store)
++          ds_force_ms_store && !render->stencil_att.is_memoryless)
+          stencil_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
+ 
+       mtl_render_set_stencil_store_action(encoder, stencil_store_action);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index f2a85dd..d19db32 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -120,6 +120,7 @@ struct kk_attachment {
+    VkAttachmentLoadOp load_op;
+    VkAttachmentStoreOp store_op;
+    VkClearValue clear_value;
++   bool is_memoryless;
+ };
+ 
+ struct kk_rendering_state {
+@@ -147,6 +148,7 @@ struct kk_rendering_state {
+    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
+    bool force_attachment_store;
+    bool rendering_to_whole_framebuffer;
++   bool has_memoryless_att;
+ };
+ 
+ /* Dirty tracking bits for state not tracked by vk_dynamic_graphics_state or
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 109c5f4..e6448e8 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -60,10 +60,13 @@ kk_attachment_init(struct kk_attachment *att,
+    }
+ 
+    VK_FROM_HANDLE(kk_image_view, iview, info->imageView);
++   const struct kk_image *image =
++      container_of(iview->vk.image, struct kk_image, vk);
+    *att = (struct kk_attachment){
+       .flags = vk_get_rendering_attachment_flags(info),
+       .vk_format = iview->vk.format,
+       .iview = iview,
++      .is_memoryless = image->memoryless,
+    };
+ 
+    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
+@@ -144,10 +147,16 @@ kk_fill_common_attachment_description(
+                              info->load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+                             info->store_op == VK_ATTACHMENT_STORE_OP_NONE;
+ 
+-   enum mtl_load_action load_action =
+-      force_attachment_load
+-         ? MTL_LOAD_ACTION_LOAD
+-         : vk_attachment_load_op_to_mtl_load_action(info->load_op);
++   enum mtl_load_action load_action;
++   if (info->is_memoryless) {
++      load_action = (info->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
++                       ? MTL_LOAD_ACTION_CLEAR
++                       : MTL_LOAD_ACTION_DONT_CARE;
++   } else {
++      load_action = force_attachment_load
++                       ? MTL_LOAD_ACTION_LOAD
++                       : vk_attachment_load_op_to_mtl_load_action(info->load_op);
++   }
+ 
+    mtl_render_pass_attachment_descriptor_set_load_action(descriptor,
+                                                          load_action);
+@@ -276,6 +285,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    for (uint32_t i = 0; i < render->color_att_count; i++) {
+       kk_attachment_init(&render->color_att[i],
+                          &pRenderingInfo->pColorAttachments[i]);
++      render->has_memoryless_att |= render->color_att[i].is_memoryless;
+       kk_merge_render_iview(&framebuffer_extent, render->color_att[i].iview);
+       does_any_attachment_clear |=
+          (pRenderingInfo->pColorAttachments[i].loadOp ==
+@@ -291,6 +301,8 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ 
+    kk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment);
+    kk_attachment_init(&render->stencil_att, pRenderingInfo->pStencilAttachment);
++   render->has_memoryless_att |= render->depth_att.is_memoryless ||
++                                 render->stencil_att.is_memoryless;
+    kk_merge_render_iview(&framebuffer_extent,
+                          render->depth_att.iview ?: render->stencil_att.iview);
+ 
+@@ -451,23 +463,23 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    mtl_render_pass_descriptor_set_visibility_accumulate(pass_descriptor, true);
+ 
+    /* Store descriptor in case we need to restart the pass at pipeline barrier,
+-    * but force loads */
++    * but force loads (skipping Memoryless attachments, which cannot Load). */
+    for (uint32_t i = 0; i < render->color_att_count; i++) {
+       const struct kk_image_view *iview = render->color_att[i].iview;
+-      if (!iview)
++      if (!iview || render->color_att[i].is_memoryless)
+          continue;
+       mtl_render_pass_attachment_descriptor *attachment_descriptor =
+          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
+       mtl_render_pass_attachment_descriptor_set_load_action(
+          attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+    }
+-   if (render->depth_att.iview) {
++   if (render->depth_att.iview && !render->depth_att.is_memoryless) {
+       mtl_render_pass_attachment_descriptor *attachment_descriptor =
+          mtl_render_pass_descriptor_get_depth_attachment(pass_descriptor);
+       mtl_render_pass_attachment_descriptor_set_load_action(
+          attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+    }
+-   if (render->stencil_att.iview) {
++   if (render->stencil_att.iview && !render->stencil_att.is_memoryless) {
+       mtl_render_pass_attachment_descriptor *attachment_descriptor =
+          mtl_render_pass_descriptor_get_stencil_attachment(pass_descriptor);
+       mtl_render_pass_attachment_descriptor_set_load_action(
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index ff27c3a..f46ca3d 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -67,8 +67,13 @@ kk_GetMemoryMetalHandlePropertiesEXT(
+    default:
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
+-   pMemoryMetalHandleProperties->memoryTypeBits =
+-      BITFIELD_MASK(pdev->mem_type_count);
++   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
++   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++      if (pdev->mem_types[i].propertyFlags &
++          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
++         memory_types &= ~BITFIELD_BIT(i);
++   }
++   pMemoryMetalHandleProperties->memoryTypeBits = memory_types;
+ 
+    return VK_SUCCESS;
+ }
+@@ -90,8 +95,13 @@ kk_GetMemoryHostPointerPropertiesEXT(
+    default:
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
+-   pMemoryHostPointerProperties->memoryTypeBits =
+-      BITFIELD_MASK(pdev->mem_type_count);
++   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
++   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++      if (pdev->mem_types[i].propertyFlags &
++          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
++         memory_types &= ~BITFIELD_BIT(i);
++   }
++   pMemoryHostPointerProperties->memoryTypeBits = memory_types;
+ 
+    return VK_SUCCESS;
+ }
+@@ -135,6 +145,11 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+ 
+    bool import_metal = (metal_info && metal_info->handleType) || ofd_heap;
+    bool import_host = host_info && host_info->handleType;
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   bool is_lazy =
++      pAllocateInfo->memoryTypeIndex < pdev->mem_type_count &&
++      (pdev->mem_types[pAllocateInfo->memoryTypeIndex].propertyFlags &
++       VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+ 
+    if (import_metal || import_host) {
+       mem->bo = CALLOC_STRUCT(kk_bo);
+@@ -168,6 +183,14 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+ 
+       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
+       mem->bo->cpu = mtl_get_contents(mem->bo->map);
++   } else if (is_lazy) {
++      mem->bo = CALLOC_STRUCT(kk_bo);
++      if (!mem->bo) {
++         result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_HOST_MEMORY, "%m");
++         goto fail_alloc;
++      }
++      mem->bo->is_lazy = true;
++      mem->bo->size_B = aligned_size;
+    } else {
+       result =
+          kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment, &mem->bo);
+@@ -223,6 +246,11 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
+       return VK_SUCCESS;
+    }
+ 
++   if (mem->bo->is_lazy) {
++      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
++                       "Cannot map lazily allocated memory.");
++   }
++
+    const VkDeviceSize offset = pMemoryMapInfo->offset;
+    const VkDeviceSize size = vk_device_memory_range(
+       &mem->vk, pMemoryMapInfo->offset, pMemoryMapInfo->size);
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 1815229..255326f 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -624,13 +624,81 @@ kk_image_views_keep_layout(const VkImageCreateInfo *pCreateInfo)
+    return true;
+ }
+ 
++static bool
++kk_image_can_be_memoryless(const VkImageCreateInfo *pCreateInfo)
++{
++   if (!mtl_memoryless_enabled())
++      return false;
++
++   if (pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
++       pCreateInfo->imageType != VK_IMAGE_TYPE_2D)
++      return false;
++
++   const VkImageUsageFlags usage = pCreateInfo->usage;
++   if (!(usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
++      return false;
++
++   if (!(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
++      return false;
++
++   const VkImageUsageFlags forbidden_usage =
++      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
++      VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
++      VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++   if (usage & forbidden_usage)
++      return false;
++
++   const VkImageCreateFlags forbidden_flags =
++      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT |
++      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
++      VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
++   if (pCreateInfo->flags & forbidden_flags)
++      return false;
++
++   if (pCreateInfo->arrayLayers != 1u || pCreateInfo->mipLevels != 1u)
++      return false;
++
++   if (vk_find_struct_const(pCreateInfo->pNext,
++                            EXTERNAL_MEMORY_IMAGE_CREATE_INFO) != NULL)
++      return false;
++
++   const enum pipe_format pformat =
++      vk_format_to_pipe_format(pCreateInfo->format);
++   /* kk_attachment_do_renderpass_resolve forces meta resolve (sampling the
++    * source texture) for MSAA depth/stencil, so only allow MSAA color and
++    * single-sample depth/stencil in v1. */
++   if (((usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
++        util_format_is_depth_or_stencil(pformat)) &&
++       pCreateInfo->samples > VK_SAMPLE_COUNT_1_BIT)
++      return false;
++
++   /* Metal forbids MTLTextureUsagePixelFormatView on Memoryless textures. */
++   if (pformat == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
++      return false;
++
++   if ((pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
++       !kk_image_views_keep_layout(pCreateInfo))
++      return false;
++
++   return true;
++}
++
+ static VkResult
+ kk_image_init(struct kk_device *dev, struct kk_image *image,
+               const VkImageCreateInfo *pCreateInfo)
+ {
++   /* Check eligibility against raw pCreateInfo->usage BEFORE MSAA attachments
++    * get VK_IMAGE_USAGE_SAMPLED_BIT appended below. */
++   image->memoryless = kk_image_can_be_memoryless(pCreateInfo);
++
+    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+ 
+-   if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++   if (!image->memoryless &&
++       (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        image->vk.samples > 1) {
+       image->vk.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+@@ -665,7 +733,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
+       kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
+                            width_scale, height_scale,
+                            kk_image_views_keep_layout(pCreateInfo),
+-                           &image->planes[plane].layout);
++                           image->memoryless, &image->planes[plane].layout);
+    }
+ 
+    return VK_SUCCESS;
+@@ -780,6 +848,14 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
+       }
+    }
+ 
++   if (!image->memoryless) {
++      for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++         if (pdev->mem_types[i].propertyFlags &
++             VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
++            memory_types &= ~BITFIELD_BIT(i);
++      }
++   }
++
+    // TODO hope for the best?
+ 
+    uint64_t size_B = 0;
+@@ -955,17 +1031,29 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
+                                &plane_align_B);
+    *offset_B = align64(*offset_B, plane_align_B);
+ 
+-   assert(plane->layout.linear || mem->bo->mtl_handle);
++   if (!plane->layout.memoryless && mem->bo->is_lazy)
++      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
++   assert(plane->layout.linear || plane->layout.memoryless ||
++          mem->bo->mtl_handle);
+ 
+    /* Linear textures in Metal need to be allocated through a buffer... */
+    plane->mem = mem;
+    plane->mem_offset_B = *offset_B;
+-   plane->mtl_handle = kk_image_plane_create_texture(plane, &plane->layout, 0u);
++   if (plane->layout.memoryless) {
++      plane->mtl_handle = mtl_new_memoryless_texture_with_descriptor(
++         dev->mtl_handle, &plane->layout);
++      if (!plane->mtl_handle)
++         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      plane->addr = 0u;
++   } else {
++      plane->mtl_handle =
++         kk_image_plane_create_texture(plane, &plane->layout, 0u);
++      plane->addr = mem->bo->gpu + *offset_B;
++   }
+    if (image->vk.base.object_name)
+       mtl_resource_set_label(plane->mtl_handle, image->vk.base.object_name);
+ 
+-   plane->addr = mem->bo->gpu + *offset_B;
+-
+    /* Create auxiliary 2D array texture for 3D images so we can use 2D views of
+     * it */
+    if (plane->layout.type == MTL_TEXTURE_TYPE_3D &&
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 40e75a2..507f136 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -53,6 +53,9 @@ struct kk_image {
+    /* Forces alpha value to be one when creating views. Needed for WSI */
+    bool wsi_opaque_alpha;
+ 
++   /* True when backed by MTLStorageModeMemoryless (transient attachment only) */
++   bool memoryless;
++
+    uint8_t plane_count;
+    struct kk_image_plane planes[3];
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index 4cc9f64..93551da 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -150,6 +150,23 @@ kk_image_layout_calc_tiled(const struct kk_device *dev,
+    mtl_heap_texture_size_and_align_with_descriptor(
+       dev->mtl_handle, layout, &layout->size_B, &layout->align_B);
+ 
++   if (layout->memoryless) {
++      /* Guard against align64 divide-by-zero if Metal reports 0 for transient
++       * texture alignment. */
++      layout->align_B = MAX2(layout->align_B, 16384u);
++      if (layout->size_B == 0u) {
++         const uint64_t bpp = util_format_get_blocksize(layout->format.pipe);
++         layout->size_B =
++            align64((uint64_t)layout->width_px * layout->height_px * bpp *
++                       MAX2(layout->sample_count_sa, 1u),
++                    layout->align_B);
++      }
++      layout->layer_stride_B = layout->size_B;
++      layout->level_offsets_B[0] = 0;
++      layout->level_offsets_B[1] = layout->size_B;
++      return;
++   }
++
+    /* Stop here if layer stride is not validated for below calculations */
+    if (!kk_image_layout_layer_stride_defined(layout))
+       return;
+@@ -220,7 +237,7 @@ void
+ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+                      enum pipe_format format, const uint8_t width_scale,
+                      const uint8_t height_scale, bool views_keep_layout,
+-                     struct kk_image_layout *layout)
++                     bool memoryless, struct kk_image_layout *layout)
+ {
+    const struct kk_physical_device *pdev = kk_device_physical(dev);
+    const struct kk_va_format *supported_format = kk_get_va_format(format);
+@@ -240,9 +257,11 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+    if (image->external_handle_types &
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+       layout->optimized_layout = false;
+-   layout->usage = vk_image_usage_flags_to_mtl_texture_usage(
+-      image->usage, image->create_flags, views_keep_layout,
+-      supported_format->atomic);
++   layout->memoryless = memoryless;
++   layout->usage = memoryless ? MTL_TEXTURE_USAGE_RENDER_TARGET
++                              : vk_image_usage_flags_to_mtl_texture_usage(
++                                   image->usage, image->create_flags,
++                                   views_keep_layout, supported_format->atomic);
+    layout->create_flags = image->create_flags;
+    layout->format.pipe = format;
+    layout->format.mtl = supported_format->mtl_pixel_format;
+@@ -257,7 +276,7 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+     * to reinterpret the format with a different format. This seems to be the
+     * only format with this issue.
+     */
+-   if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
++   if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && !memoryless) {
+       layout->usage |= MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.h b/src/kosmickrisp/vulkan/kk_image_layout.h
+index f964fdb..9094da2 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.h
++++ b/src/kosmickrisp/vulkan/kk_image_layout.h
+@@ -42,6 +42,9 @@ struct kk_image_layout {
+    /** Whether to allow Metal to optimize image contents for the GPU */
+    uint8_t optimized_layout;
+ 
++   /** Whether this plane is backed by MTLStorageModeMemoryless */
++   bool memoryless;
++
+    enum mtl_texture_usage usage;
+ 
+    VkImageCreateFlags create_flags;
+@@ -219,7 +222,7 @@ bool kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
+ void kk_image_layout_init(const struct kk_device *dev,
+                           const struct vk_image *image, enum pipe_format format,
+                           const uint8_t width_scale, const uint8_t height_scale,
+-                          bool views_keep_layout,
++                          bool views_keep_layout, bool memoryless,
+                           struct kk_image_layout *layout);
+ 
+ #endif /* KK_IMAGE_LAYOUT_H */
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index 52e04fb..c5176cc 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -196,8 +196,9 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+          view_layout.array_len = subres_layout.layers;
+       }
+ 
+-      if (view->vk.usage &
+-          (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
++      if (!plane->layout.memoryless &&
++          (view->vk.usage &
++           (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))) {
+          view->planes[view_plane].mtl_handle_sampled =
+             mtl_new_texture_view_with(mtl_handle, &view_layout);
+          view->planes[view_plane].sampled_gpu_resource_id =
+@@ -205,7 +206,8 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+                view->planes[view_plane].mtl_handle_sampled);
+       }
+ 
+-      if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
++      if (!plane->layout.memoryless &&
++          (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+          /* For storage images, we can't have any cubes */
+          if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+              view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+@@ -220,36 +222,45 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+ 
+       if (view->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+-         bool requires_type_change =
+-            view_layout.view_type != VK_IMAGE_VIEW_TYPE_3D &&
+-            view_layout.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+-         bool requires_format_change = view->vk.format != image->vk.format;
+-         VkImageViewType original_type = view_layout.view_type;
+-
+-         /* Required so sampling from input attachments actually return (d, 0,
+-          * 0, 1) for d/s attachments and render targets cannot have swizzle
+-          * according to Metal...
+-          */
+-         if (requires_type_change || requires_format_change) {
+-            view_layout.view_type = requires_type_change
+-                                       ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+-                                       : original_type;
+-            view->planes[view_plane].mtl_handle_input =
+-               mtl_new_texture_view_with(mtl_handle, &view_layout);
+-         } else
+-            view->planes[view_plane].mtl_handle_input = mtl_retain(mtl_handle);
+-         view->planes[view_plane].input_gpu_resource_id =
+-            mtl_texture_get_gpu_resource_id(
+-               view->planes[view_plane].mtl_handle_input);
+-
+-         /* Handle mutable formats */
+-         view->planes[view_plane].render_is_view = requires_format_change;
+-         if (requires_format_change) {
+-            view_layout.view_type = original_type;
+-            view->planes[view_plane].mtl_handle_render =
+-               mtl_new_texture_view_with_no_swizzle(mtl_handle, &view_layout);
+-         } else /* Subresource indices will be set in attachment descriptor */
++         if (plane->layout.memoryless) {
++            /* Memoryless textures only allow MTLTextureUsageRenderTarget and
++             * cannot create input/sampled handles or query gpuResourceID. */
++            view->planes[view_plane].mtl_handle_input = NULL;
++            view->planes[view_plane].input_gpu_resource_id = 0u;
++            view->planes[view_plane].render_is_view = false;
+             view->planes[view_plane].mtl_handle_render = mtl_retain(mtl_handle);
++         } else {
++            bool requires_type_change =
++               view_layout.view_type != VK_IMAGE_VIEW_TYPE_3D &&
++               view_layout.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++            bool requires_format_change = view->vk.format != image->vk.format;
++            VkImageViewType original_type = view_layout.view_type;
++
++            /* Required so sampling from input attachments actually return (d, 0,
++             * 0, 1) for d/s attachments and render targets cannot have swizzle
++             * according to Metal...
++             */
++            if (requires_type_change || requires_format_change) {
++               view_layout.view_type = requires_type_change
++                                          ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
++                                          : original_type;
++               view->planes[view_plane].mtl_handle_input =
++                  mtl_new_texture_view_with(mtl_handle, &view_layout);
++            } else
++               view->planes[view_plane].mtl_handle_input = mtl_retain(mtl_handle);
++            view->planes[view_plane].input_gpu_resource_id =
++               mtl_texture_get_gpu_resource_id(
++                  view->planes[view_plane].mtl_handle_input);
++
++            /* Handle mutable formats */
++            view->planes[view_plane].render_is_view = requires_format_change;
++            if (requires_format_change) {
++               view_layout.view_type = original_type;
++               view->planes[view_plane].mtl_handle_render =
++                  mtl_new_texture_view_with_no_swizzle(mtl_handle, &view_layout);
++            } else /* Subresource indices will be set in attachment descriptor */
++               view->planes[view_plane].mtl_handle_render = mtl_retain(mtl_handle);
++         }
+       }
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 1412fe6..412b03e 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1270,6 +1270,14 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+       .heapIndex = sysmem_heap_idx,
+    };
+ 
++   if (mtl_memoryless_enabled()) {
++      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
++         .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++                          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
++         .heapIndex = sysmem_heap_idx,
++      };
++   }
++
+    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
+    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
+ 

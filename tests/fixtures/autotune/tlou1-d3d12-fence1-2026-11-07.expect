@@ -1,0 +1,13 @@
+{
+ "dialogs": [],
+ "end": {},
+ "matched": [
+  "d3d12-fence1",
+  "fex-runtime-fault"
+ ],
+ "next": [],
+ "note": "",
+ "outcome": "crashed",
+ "stage": 2,
+ "status": "known"
+}

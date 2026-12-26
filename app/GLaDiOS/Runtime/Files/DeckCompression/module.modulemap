@@ -1,0 +1,7 @@
+module DeckCompression [system] {
+    header "DeckCompression.h"
+    link "archive"
+    link "lzma"
+    link "z"
+    export *
+}

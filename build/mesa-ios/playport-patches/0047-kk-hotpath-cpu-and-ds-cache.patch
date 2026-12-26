@@ -1,0 +1,1522 @@
+Subject: [PATCH 47/47] kosmickrisp: strip redundant autoreleasepools, cache DS state, dedup root bind and residency commit
+SPDX-License-Identifier: MIT
+
+1. Remove redundant @autoreleasepool blocks from pure Objective-C message
+   send hot paths in mtl_argument_table.m, mtl_encoder.m, mtl_render_state.m,
+   mtl_command_queue.m, and mtl_residency_set.m (retaining pools around
+   allocations, NSError, NSString conversions, and feedback blocks).
+2. Cache dynamic MTLDepthStencilState objects per device (bounded at 512).
+3. Skip redundant mtl_set_address(..., 0) calls when root_addr is unchanged.
+4. Track a residency_set dirty flag to skip no-op commit/requestResidency.
+
+---
+diff --git a/src/kosmickrisp/bridge/mtl_argument_table.m b/src/kosmickrisp/bridge/mtl_argument_table.m
+index 5253055..8ba65b4 100644
+--- a/src/kosmickrisp/bridge/mtl_argument_table.m
++++ b/src/kosmickrisp/bridge/mtl_argument_table.m
+@@ -21,10 +21,8 @@
+ mtl_set_max_buffer_binding_count(mtl_argument_table_descriptor *descriptor,
+                                  uint32_t count)
+ {
+-   @autoreleasepool {
+-      MTL4ArgumentTableDescriptor *desc = (MTL4ArgumentTableDescriptor *)descriptor;
+-      desc.maxBufferBindCount = count;
+-   }
++   MTL4ArgumentTableDescriptor *desc = (MTL4ArgumentTableDescriptor *)descriptor;
++   desc.maxBufferBindCount = count;
+ }
+ 
+ /* MTLArgumentTable */
+@@ -42,8 +40,6 @@
+ void
+ mtl_set_address(mtl_argument_table *table, uint64_t address, uint32_t binding)
+ {
+-   @autoreleasepool {
+-      id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
+-      [t setAddress:address atIndex:binding];
+-   }
++   id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
++   [t setAddress:address atIndex:binding];
+ }
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index c8ed5bb..f8a689e 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -58,42 +58,34 @@
+ mtl_command_queue_add_residency_set(mtl_command_queue *cmd_queue,
+                                     mtl_residency_set *set)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)cmd_queue;
+-      id<MTLResidencySet> s = (id<MTLResidencySet>)set;
+-      return [queue addResidencySet:s];
+-   }
++   id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)cmd_queue;
++   id<MTLResidencySet> s = (id<MTLResidencySet>)set;
++   return [queue addResidencySet:s];
+ }
+ 
+ void
+ mtl_command_queue_remove_residency_set(mtl_command_queue *cmd_queue,
+                                        mtl_residency_set *set)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)cmd_queue;
+-      id<MTLResidencySet> s = (id<MTLResidencySet>)set;
+-      return [queue removeResidencySet:s];
+-   }
++   id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)cmd_queue;
++   id<MTLResidencySet> s = (id<MTLResidencySet>)set;
++   return [queue removeResidencySet:s];
+ }
+ 
+ void
+ mtl_signal_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+-      id<MTLEvent> e = (id<MTLEvent>)event;
+-      [q signalEvent:e value:value];
+-   }
++   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++   id<MTLEvent> e = (id<MTLEvent>)event;
++   [q signalEvent:e value:value];
+ }
+ 
+ void
+ mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+-      id<MTLEvent> e = (id<MTLEvent>)event;
+-      [q waitForEvent:e value:value];
+-   }
++   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++   id<MTLEvent> e = (id<MTLEvent>)event;
++   [q waitForEvent:e value:value];
+ }
+ 
+ void
+@@ -101,30 +93,24 @@
+                          mtl_command_buffer **command_buffers, uint32_t count,
+                          mtl_commit_options *options)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+-      id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
+-      MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
+-      [q commit:cmds count:count options:opt];
+-   }
++   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++   id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
++   MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
++   [q commit:cmds count:count options:opt];
+ }
+ 
+ void
+ mtl_command_queue_wait_for_drawable(mtl_command_queue *queue, void *drawable)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+-      id<MTLDrawable> d = (id<MTLDrawable>)drawable;
+-      [q waitForDrawable:d];
+-   }
++   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++   id<MTLDrawable> d = (id<MTLDrawable>)drawable;
++   [q waitForDrawable:d];
+ }
+ 
+ void
+ mtl_command_queue_signal_drawable(mtl_command_queue *queue, void *drawable)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+-      id<MTLDrawable> d = (id<MTLDrawable>)drawable;
+-      [q signalDrawable:d];
+-   }
++   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++   id<MTLDrawable> d = (id<MTLDrawable>)drawable;
++   [q signalDrawable:d];
+ }
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index 7e8003d..f2f0017 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -45,10 +45,8 @@
+ void
+ mtl_end_encoding(void *encoder)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+-      [enc endEncoding];
+-   }
++   id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++   [enc endEncoding];
+ }
+ 
+ void
+@@ -56,11 +54,9 @@
+                               enum mtl_stages before_queue_stages,
+                               bool alias_visibility)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+-      [enc barrierAfterStages:(MTLStages)after_stages beforeQueueStages:(MTLStages)before_queue_stages
+-           visibilityOptions:kk_barrier_visibility(alias_visibility)];
+-   }
++   id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++   [enc barrierAfterStages:(MTLStages)after_stages beforeQueueStages:(MTLStages)before_queue_stages
++        visibilityOptions:kk_barrier_visibility(alias_visibility)];
+ }
+ 
+ void
+@@ -75,11 +71,9 @@
+                                       enum mtl_stages before_queue_stages,
+                                       bool alias_visibility)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+-      [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_queue_stages
+-           visibilityOptions:kk_barrier_visibility(alias_visibility)];
+-   }
++   id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++   [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_queue_stages
++        visibilityOptions:kk_barrier_visibility(alias_visibility)];
+ }
+ 
+ void
+@@ -95,12 +89,10 @@
+                                     enum mtl_stages before_stages,
+                                     bool alias_visibility)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+-      [enc barrierAfterQueueStages:(MTLStages)after_queue_stages
+-                      beforeStages:(MTLStages)before_stages
+-                 visibilityOptions:kk_barrier_visibility(alias_visibility)];
+-   }
++   id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++   [enc barrierAfterQueueStages:(MTLStages)after_queue_stages
++                   beforeStages:(MTLStages)before_stages
++              visibilityOptions:kk_barrier_visibility(alias_visibility)];
+ }
+ 
+ void
+@@ -114,22 +106,18 @@
+ void
+ mtl_update_fence(void *encoder, mtl_fence *fence, enum mtl_stages after_stages)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+-      id<MTLFence> f = (id<MTLFence>)fence;
+-      [enc updateFence:f afterEncoderStages:(MTLStages)after_stages];
+-   }
++   id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++   id<MTLFence> f = (id<MTLFence>)fence;
++   [enc updateFence:f afterEncoderStages:(MTLStages)after_stages];
+ }
+ 
+ void
+ mtl_wait_for_fence(void *encoder, mtl_fence *fence,
+                    enum mtl_stages before_stages)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+-      id<MTLFence> f = (id<MTLFence>)fence;
+-      [enc waitForFence:f beforeEncoderStages:(MTLStages)before_stages];
+-   }
++   id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++   id<MTLFence> f = (id<MTLFence>)fence;
++   [enc waitForFence:f beforeEncoderStages:(MTLStages)before_stages];
+ }
+ 
+ void
+@@ -162,10 +150,8 @@
+ void
+ mtl_encoder_pop_debug_group(void *encoder)
+ {
+-   @autoreleasepool {
+-      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+-      [enc popDebugGroup];
+-   }
++   id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++   [enc popDebugGroup];
+ }
+ 
+ /* MTLComputeEncoder */
+@@ -184,58 +170,52 @@
+                                mtl_buffer *dst_buf, size_t dst_offset,
+                                size_t size)
+ {
+-   @autoreleasepool {
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      id<MTLBuffer> mtl_src_buffer = (id<MTLBuffer>)src_buf;
+-      id<MTLBuffer> mtl_dst_buffer = (id<MTLBuffer>)dst_buf;
+-      [enc copyFromBuffer:mtl_src_buffer sourceOffset:src_offset toBuffer:mtl_dst_buffer destinationOffset:dst_offset size:size];
+-   }
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   id<MTLBuffer> mtl_src_buffer = (id<MTLBuffer>)src_buf;
++   id<MTLBuffer> mtl_dst_buffer = (id<MTLBuffer>)dst_buf;
++   [enc copyFromBuffer:mtl_src_buffer sourceOffset:src_offset toBuffer:mtl_dst_buffer destinationOffset:dst_offset size:size];
+ }
+ 
+ void
+ mtl_copy_from_buffer_to_texture(mtl_compute_encoder *encoder,
+                                 struct mtl_buffer_image_copy *data)
+ {
+-   @autoreleasepool {
+-      const MTLSize size = MTLSizeMake(data->image_size.x, data->image_size.y, data->image_size.z);
+-      const MTLOrigin origin = MTLOriginMake(data->image_origin.x, data->image_origin.y, data->image_origin.z);
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      id<MTLBuffer> buffer = (id<MTLBuffer>)data->buffer;
+-      id<MTLTexture> image = (id<MTLTexture>)data->image;
+-      [enc copyFromBuffer:buffer
+-             sourceOffset:data->buffer_offset_B
+-        sourceBytesPerRow:data->buffer_stride_B
+-      sourceBytesPerImage:data->buffer_2d_image_size_B
+-               sourceSize:size
+-                toTexture:image
+-         destinationSlice:data->image_slice
+-         destinationLevel:data->image_level
+-        destinationOrigin:origin
+-                  options:(MTLBlitOption)data->options];
+-   }
++   const MTLSize size = MTLSizeMake(data->image_size.x, data->image_size.y, data->image_size.z);
++   const MTLOrigin origin = MTLOriginMake(data->image_origin.x, data->image_origin.y, data->image_origin.z);
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   id<MTLBuffer> buffer = (id<MTLBuffer>)data->buffer;
++   id<MTLTexture> image = (id<MTLTexture>)data->image;
++   [enc copyFromBuffer:buffer
++          sourceOffset:data->buffer_offset_B
++     sourceBytesPerRow:data->buffer_stride_B
++   sourceBytesPerImage:data->buffer_2d_image_size_B
++            sourceSize:size
++             toTexture:image
++      destinationSlice:data->image_slice
++      destinationLevel:data->image_level
++     destinationOrigin:origin
++               options:(MTLBlitOption)data->options];
+ }
+ 
+ void
+ mtl_copy_from_texture_to_buffer(mtl_compute_encoder *encoder,
+                                 struct mtl_buffer_image_copy *data)
+ {
+-   @autoreleasepool {
+-      const MTLSize size = MTLSizeMake(data->image_size.x, data->image_size.y, data->image_size.z);
+-      const MTLOrigin origin = MTLOriginMake(data->image_origin.x, data->image_origin.y, data->image_origin.z);
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      id<MTLBuffer> buffer = (id<MTLBuffer>)data->buffer;
+-      id<MTLTexture> image = (id<MTLTexture>)data->image;
+-      [enc copyFromTexture:image
+-               sourceSlice:data->image_slice
+-               sourceLevel:data->image_level
+-              sourceOrigin:origin
+-                sourceSize:size
+-                  toBuffer:buffer
+-         destinationOffset:data->buffer_offset_B
++   const MTLSize size = MTLSizeMake(data->image_size.x, data->image_size.y, data->image_size.z);
++   const MTLOrigin origin = MTLOriginMake(data->image_origin.x, data->image_origin.y, data->image_origin.z);
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   id<MTLBuffer> buffer = (id<MTLBuffer>)data->buffer;
++   id<MTLTexture> image = (id<MTLTexture>)data->image;
++   [enc copyFromTexture:image
++            sourceSlice:data->image_slice
++            sourceLevel:data->image_level
++           sourceOrigin:origin
++             sourceSize:size
++               toBuffer:buffer
++      destinationOffset:data->buffer_offset_B
+     destinationBytesPerRow:data->buffer_stride_B
+   destinationBytesPerImage:data->buffer_2d_image_size_B
+-                   options:(MTLBlitOption)data->options];
+-   }
++                options:(MTLBlitOption)data->options];
+ }
+ 
+ void
+@@ -246,59 +226,51 @@
+                                  mtl_texture *dst_tex_handle, size_t dst_slice,
+                                  size_t dst_level, struct mtl_origin dst_origin)
+ {
+-   @autoreleasepool {
+-      MTLOrigin mtl_src_origin = MTLOriginMake(src_origin.x, src_origin.y, src_origin.z);
+-      MTLSize mtl_src_size = MTLSizeMake(src_size.x, src_size.y, src_size.z);
+-      MTLOrigin mtl_dst_origin = MTLOriginMake(dst_origin.x, dst_origin.y, dst_origin.z);
+-      id<MTLTexture> mtl_dst_tex = (id<MTLTexture>)dst_tex_handle;
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      id<MTLTexture> mtl_src_tex = (id<MTLTexture>)src_tex_handle;
+-      [enc copyFromTexture:mtl_src_tex
+-               sourceSlice:src_slice
+-               sourceLevel:src_level
+-              sourceOrigin:mtl_src_origin
+-                sourceSize:mtl_src_size
+-                 toTexture:mtl_dst_tex
+-          destinationSlice:dst_slice
+-          destinationLevel:dst_level
+-         destinationOrigin:mtl_dst_origin];
+-   }
++   MTLOrigin mtl_src_origin = MTLOriginMake(src_origin.x, src_origin.y, src_origin.z);
++   MTLSize mtl_src_size = MTLSizeMake(src_size.x, src_size.y, src_size.z);
++   MTLOrigin mtl_dst_origin = MTLOriginMake(dst_origin.x, dst_origin.y, dst_origin.z);
++   id<MTLTexture> mtl_dst_tex = (id<MTLTexture>)dst_tex_handle;
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   id<MTLTexture> mtl_src_tex = (id<MTLTexture>)src_tex_handle;
++   [enc copyFromTexture:mtl_src_tex
++            sourceSlice:src_slice
++            sourceLevel:src_level
++           sourceOrigin:mtl_src_origin
++             sourceSize:mtl_src_size
++              toTexture:mtl_dst_tex
++       destinationSlice:dst_slice
++       destinationLevel:dst_level
++      destinationOrigin:mtl_dst_origin];
+ }
+ 
+ void
+ mtl_compute_set_pipeline_state(mtl_compute_encoder *encoder,
+                                mtl_compute_pipeline_state *state_handle)
+ {
+-   @autoreleasepool {
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      id<MTLComputePipelineState> state = (id<MTLComputePipelineState>)state_handle;
+-      [enc setComputePipelineState:state];
+-   }
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   id<MTLComputePipelineState> state = (id<MTLComputePipelineState>)state_handle;
++   [enc setComputePipelineState:state];
+ }
+ 
+ void
+ mtl_compute_set_argument_table(mtl_compute_encoder *encoder,
+                                mtl_argument_table *table)
+ {
+-   @autoreleasepool {
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
+-      [enc setArgumentTable:t];
+-   }
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
++   [enc setArgumentTable:t];
+ }
+ 
+ void
+ mtl_dispatch_threads(mtl_compute_encoder *encoder,
+                      struct mtl_size grid_size, struct mtl_size local_size)
+ {
+-   @autoreleasepool {
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      MTLSize thread_count = MTLSizeMake(grid_size.x, grid_size.y, grid_size.z);
+-      MTLSize threads_per_threadgroup = MTLSizeMake(local_size.x, local_size.y,
+-                                                    local_size.z);
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   MTLSize thread_count = MTLSizeMake(grid_size.x, grid_size.y, grid_size.z);
++   MTLSize threads_per_threadgroup = MTLSizeMake(local_size.x, local_size.y,
++                                                 local_size.z);
+ 
+-      [enc dispatchThreads:thread_count threadsPerThreadgroup:threads_per_threadgroup];
+-   }
++   [enc dispatchThreads:thread_count threadsPerThreadgroup:threads_per_threadgroup];
+ }
+ 
+ void
+@@ -306,24 +278,20 @@
+                                                uint64_t addr,
+                                                struct mtl_size local_size)
+ {
+-   @autoreleasepool {
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      MTLSize threads_per_threadgroup = MTLSizeMake(local_size.x,
+-                                                    local_size.y,
+-                                                    local_size.z);
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   MTLSize threads_per_threadgroup = MTLSizeMake(local_size.x,
++                                                 local_size.y,
++                                                 local_size.z);
+ 
+-      [enc dispatchThreadgroupsWithIndirectBuffer:addr threadsPerThreadgroup:threads_per_threadgroup];
+-   }
++   [enc dispatchThreadgroupsWithIndirectBuffer:addr threadsPerThreadgroup:threads_per_threadgroup];
+ }
+ 
+ void
+ mtl_dispatch_threads_with_indirect_buffer(mtl_compute_encoder *encoder,
+                                           uint64_t addr)
+ {
+-   @autoreleasepool {
+-      id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+-      [enc dispatchThreadsWithIndirectBuffer:addr];
+-   }
++   id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   [enc dispatchThreadsWithIndirectBuffer:addr];
+ }
+ 
+ /* MTLRenderEncoder */
+@@ -344,83 +312,67 @@
+ mtl_set_viewports(mtl_render_encoder *encoder, struct mtl_viewport *viewports,
+                   uint32_t count)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      MTLViewport *vps = (MTLViewport *)viewports;
+-      [enc setViewports:vps count:count];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   MTLViewport *vps = (MTLViewport *)viewports;
++   [enc setViewports:vps count:count];
+ }
+ 
+ void
+ mtl_set_scissor_rects(mtl_render_encoder *encoder,
+                       struct mtl_scissor_rect *scissor_rects, uint32_t count)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      MTLScissorRect *rects = (MTLScissorRect *)scissor_rects;
+-      [enc setScissorRects:rects count:count];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   MTLScissorRect *rects = (MTLScissorRect *)scissor_rects;
++   [enc setScissorRects:rects count:count];
+ }
+ 
+ void
+ mtl_render_set_pipeline_state(mtl_render_encoder *encoder,
+                               mtl_render_pipeline_state *pipeline)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      id<MTLRenderPipelineState> pipe = (id<MTLRenderPipelineState>)pipeline;
+-      [enc setRenderPipelineState:pipe];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   id<MTLRenderPipelineState> pipe = (id<MTLRenderPipelineState>)pipeline;
++   [enc setRenderPipelineState:pipe];
+ }
+ 
+ void
+ mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
+                             mtl_depth_stencil_state *state)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      id<MTLDepthStencilState> s = (id<MTLDepthStencilState>)state;
+-      [enc setDepthStencilState:s];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   id<MTLDepthStencilState> s = (id<MTLDepthStencilState>)state;
++   [enc setDepthStencilState:s];
+ }
+ 
+ void
+ mtl_set_stencil_references(mtl_render_encoder *encoder, uint32_t front,
+                            uint32_t back)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc setStencilFrontReferenceValue:front backReferenceValue:back];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc setStencilFrontReferenceValue:front backReferenceValue:back];
+ }
+ 
+ void
+ mtl_set_triangle_fill_mode(mtl_render_encoder *encoder,
+                            enum mtl_triangle_fill_mode mode)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc setTriangleFillMode:(MTLTriangleFillMode)mode];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc setTriangleFillMode:(MTLTriangleFillMode)mode];
+ }
+ 
+ void
+ mtl_set_front_face_winding(mtl_render_encoder *encoder,
+                            enum mtl_winding winding)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc setFrontFacingWinding:(MTLWinding)winding];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc setFrontFacingWinding:(MTLWinding)winding];
+ }
+ 
+ void
+ mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc setCullMode:(MTLCullMode)mode];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc setCullMode:(MTLCullMode)mode];
+ }
+ 
+ void
+@@ -428,54 +380,44 @@
+                                enum mtl_visibility_result_mode mode,
+                                size_t offset)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:offset];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:offset];
+ }
+ 
+ void
+ mtl_set_depth_bias(mtl_render_encoder *encoder, float depth_bias,
+                    float slope_scale, float clamp)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc setDepthBias:depth_bias slopeScale:slope_scale clamp:clamp];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc setDepthBias:depth_bias slopeScale:slope_scale clamp:clamp];
+ }
+ 
+ void
+ mtl_set_depth_clip_mode(mtl_render_encoder *encoder,
+                         enum mtl_depth_clip_mode mode)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc setDepthClipMode:(MTLDepthClipMode)mode];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc setDepthClipMode:(MTLDepthClipMode)mode];
+ }
+ 
+ void
+ mtl_set_depth_test_bounds(mtl_render_encoder *encoder, float min, float max)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc setDepthTestMinBound:min maxBound:max];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc setDepthTestMinBound:min maxBound:max];
+ }
+ 
+ void
+ mtl_set_vertex_amplification_count(mtl_render_encoder *encoder,
+                                    uint32_t *layer_ids, uint32_t id_count)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      MTLVertexAmplificationViewMapping mappings[32];
+-      for (uint32_t i = 0u; i < id_count; ++i) {
+-         mappings[i].renderTargetArrayIndexOffset = layer_ids[i];
+-         mappings[i].viewportArrayIndexOffset = 0u;
+-      }
+-      [enc setVertexAmplificationCount:id_count viewMappings:mappings];
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   MTLVertexAmplificationViewMapping mappings[32];
++   for (uint32_t i = 0u; i < id_count; ++i) {
++      mappings[i].renderTargetArrayIndexOffset = layer_ids[i];
++      mappings[i].viewportArrayIndexOffset = 0u;
+    }
++   [enc setVertexAmplificationCount:id_count viewMappings:mappings];
+ }
+ 
+ void
+@@ -483,11 +425,9 @@
+                               mtl_argument_table *table,
+                               enum mtl_render_stages stages)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
+-      [enc setArgumentTable:t atStages:(MTLRenderStages)stages];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
++   [enc setArgumentTable:t atStages:(MTLRenderStages)stages];
+ }
+ 
+ void
+@@ -496,11 +436,9 @@
+                     uint32_t vertexCount, uint32_t instanceCount,
+                     uint32_t baseInstance)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
+-      [enc drawPrimitives:type vertexStart:vertexStart vertexCount:vertexCount instanceCount:instanceCount baseInstance:baseInstance];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
++   [enc drawPrimitives:type vertexStart:vertexStart vertexCount:vertexCount instanceCount:instanceCount baseInstance:baseInstance];
+ }
+ 
+ void
+@@ -512,19 +450,17 @@
+                             uint32_t instance_count, int32_t base_vertex,
+                             uint32_t base_instance)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      MTLIndexType ndx_type = (MTLIndexType)index_type;
+-      MTLPrimitiveType primitive = (MTLPrimitiveType)primitve_type;
+-      [enc drawIndexedPrimitives:primitive
+-                      indexCount:index_count
+-                       indexType:ndx_type
+-                     indexBuffer:index_addr
+-               indexBufferLength:index_buffer_length
+-                   instanceCount:instance_count
+-                      baseVertex:base_vertex
+-                    baseInstance:base_instance];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   MTLIndexType ndx_type = (MTLIndexType)index_type;
++   MTLPrimitiveType primitive = (MTLPrimitiveType)primitve_type;
++   [enc drawIndexedPrimitives:primitive
++                   indexCount:index_count
++                    indexType:ndx_type
++                  indexBuffer:index_addr
++            indexBufferLength:index_buffer_length
++                instanceCount:instance_count
++                   baseVertex:base_vertex
++                 baseInstance:base_instance];
+ }
+ 
+ void
+@@ -532,10 +468,8 @@
+                              enum mtl_primitive_type primitve_type,
+                              uint64_t addr)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      [enc drawPrimitives:(MTLPrimitiveType)primitve_type indirectBuffer:addr];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   [enc drawPrimitives:(MTLPrimitiveType)primitve_type indirectBuffer:addr];
+ }
+ 
+ void
+@@ -546,30 +480,26 @@
+                                      uint64_t index_buffer_length,
+                                      uint64_t addr)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
+-      MTLIndexType ndx_type = (MTLIndexType)index_type;
+-      [enc drawIndexedPrimitives:type
+-                       indexType:ndx_type
+-                     indexBuffer:index_addr
+-               indexBufferLength:index_buffer_length
+-                  indirectBuffer:addr];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
++   MTLIndexType ndx_type = (MTLIndexType)index_type;
++   [enc drawIndexedPrimitives:type
++                    indexType:ndx_type
++                  indexBuffer:index_addr
++            indexBufferLength:index_buffer_length
++               indirectBuffer:addr];
+ }
+ 
+ void
+ mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
+                             mtl_counter_heap *heap, uint32_t index)
+ {
+-   @autoreleasepool {
+-      id<MTL4ComputeCommandEncoder> enc =
+-         (id<MTL4ComputeCommandEncoder>)encoder;
+-      id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
+-      [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+-                                intoHeap:h
+-                                 atIndex:index];
+-   }
++   id<MTL4ComputeCommandEncoder> enc =
++      (id<MTL4ComputeCommandEncoder>)encoder;
++   id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
++   [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
++                             intoHeap:h
++                              atIndex:index];
+ }
+ 
+ void
+@@ -577,14 +507,12 @@
+                            enum mtl_render_stages stage, mtl_counter_heap *heap,
+                            uint32_t index)
+ {
+-   @autoreleasepool {
+-      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-      id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
+-      [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+-                              afterStage:(MTLRenderStages)stage
+-                                intoHeap:h
+-                                 atIndex:index];
+-   }
++   id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
++   [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
++                           afterStage:(MTLRenderStages)stage
++                             intoHeap:h
++                              atIndex:index];
+ }
+ 
+ 
+@@ -593,27 +521,21 @@
+                                   enum mtl_store_action action,
+                                   uint32_t index)
+ {
+-    @autoreleasepool {
+-        id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-        [enc setColorStoreAction:(MTLStoreAction)action
+-                         atIndex:index];
+-    }
++     id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++     [enc setColorStoreAction:(MTLStoreAction)action
++                      atIndex:index];
+ }
+ 
+ void mtl_render_set_depth_store_action(mtl_render_encoder *encoder,
+                                        enum mtl_store_action action)
+ {
+-    @autoreleasepool {
+-        id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-        [enc setDepthStoreAction:(MTLStoreAction)action];
+-    }
++     id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++     [enc setDepthStoreAction:(MTLStoreAction)action];
+ }
+ 
+ void mtl_render_set_stencil_store_action(mtl_render_encoder *encoder,
+                                        enum mtl_store_action action)
+ {
+-    @autoreleasepool {
+-        id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+-        [enc setStencilStoreAction:(MTLStoreAction)action];
+-    }
++     id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++     [enc setStencilStoreAction:(MTLStoreAction)action];
+ }
+diff --git a/src/kosmickrisp/bridge/mtl_render_state.m b/src/kosmickrisp/bridge/mtl_render_state.m
+index e5a20be..3f91d13 100644
+--- a/src/kosmickrisp/bridge/mtl_render_state.m
++++ b/src/kosmickrisp/bridge/mtl_render_state.m
+@@ -30,60 +30,48 @@
+ mtl_render_pass_descriptor_get_color_attachment(
+    mtl_render_pass_descriptor *descriptor, uint32_t index)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      return desc.colorAttachments[index];
+-   }
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   return desc.colorAttachments[index];
+ }
+ 
+ mtl_render_pass_attachment_descriptor *
+ mtl_render_pass_descriptor_get_depth_attachment(
+    mtl_render_pass_descriptor *descriptor)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      return desc.depthAttachment;
+-   }
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   return desc.depthAttachment;
+ }
+ 
+ mtl_render_pass_attachment_descriptor *
+ mtl_render_pass_descriptor_get_stencil_attachment(
+    mtl_render_pass_descriptor *descriptor)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      return desc.stencilAttachment;
+-   }
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   return desc.stencilAttachment;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_texture(
+    mtl_render_pass_attachment_descriptor *descriptor, mtl_texture *texture)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.texture = (id<MTLTexture>)texture;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.texture = (id<MTLTexture>)texture;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_level(
+    mtl_render_pass_attachment_descriptor *descriptor, uint32_t level)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.level = level;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.level = level;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_slice(
+    mtl_render_pass_attachment_descriptor *descriptor, uint32_t slice)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.slice = slice;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.slice = slice;
+ }
+ 
+ void
+@@ -91,10 +79,8 @@
+    mtl_render_pass_attachment_descriptor *descriptor,
+    enum mtl_load_action action)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.loadAction = (MTLLoadAction)action;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.loadAction = (MTLLoadAction)action;
+ }
+ 
+ void
+@@ -102,10 +88,8 @@
+    mtl_render_pass_attachment_descriptor *descriptor,
+    enum mtl_store_action action)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.storeAction = (MTLStoreAction)action;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.storeAction = (MTLStoreAction)action;
+ }
+ 
+ void
+@@ -113,130 +97,104 @@
+    mtl_render_pass_attachment_descriptor *descriptor,
+    struct mtl_clear_color clear_color)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassColorAttachmentDescriptor *desc = (MTLRenderPassColorAttachmentDescriptor *)descriptor;
+-      desc.clearColor = MTLClearColorMake(clear_color.red, clear_color.green, clear_color.blue, clear_color.alpha);
+-   }
++   MTLRenderPassColorAttachmentDescriptor *desc = (MTLRenderPassColorAttachmentDescriptor *)descriptor;
++   desc.clearColor = MTLClearColorMake(clear_color.red, clear_color.green, clear_color.blue, clear_color.alpha);
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_clear_depth(
+    mtl_render_pass_attachment_descriptor *descriptor, double depth)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassDepthAttachmentDescriptor *desc = (MTLRenderPassDepthAttachmentDescriptor *)descriptor;
+-      desc.clearDepth = depth;
+-   }
++   MTLRenderPassDepthAttachmentDescriptor *desc = (MTLRenderPassDepthAttachmentDescriptor *)descriptor;
++   desc.clearDepth = depth;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_clear_stencil(mtl_render_pass_attachment_descriptor *descriptor,
+                                                         uint32_t stencil)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassStencilAttachmentDescriptor *desc = (MTLRenderPassStencilAttachmentDescriptor *)descriptor;
+-      desc.clearStencil = stencil;
+-   }
++   MTLRenderPassStencilAttachmentDescriptor *desc = (MTLRenderPassStencilAttachmentDescriptor *)descriptor;
++   desc.clearStencil = stencil;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_depth_resolve_filter(mtl_render_pass_attachment_descriptor *descriptor,
+                                                                enum mtl_depth_resolve_filter filter)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassDepthAttachmentDescriptor *desc = (MTLRenderPassDepthAttachmentDescriptor *)descriptor;
+-      desc.depthResolveFilter = (MTLMultisampleDepthResolveFilter)filter;
+-   }
++   MTLRenderPassDepthAttachmentDescriptor *desc = (MTLRenderPassDepthAttachmentDescriptor *)descriptor;
++   desc.depthResolveFilter = (MTLMultisampleDepthResolveFilter)filter;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_stencil_resolve_filter(mtl_render_pass_attachment_descriptor *descriptor,
+                                                                  enum mtl_stencil_resolve_filter filter)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassStencilAttachmentDescriptor *desc = (MTLRenderPassStencilAttachmentDescriptor *)descriptor;
+-      desc.stencilResolveFilter = (MTLMultisampleStencilResolveFilter)filter;
+-   }
++   MTLRenderPassStencilAttachmentDescriptor *desc = (MTLRenderPassStencilAttachmentDescriptor *)descriptor;
++   desc.stencilResolveFilter = (MTLMultisampleStencilResolveFilter)filter;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_resolve_texture(mtl_render_pass_attachment_descriptor *descriptor,
+                                                           mtl_texture *resolve_texture)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.resolveTexture = resolve_texture;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.resolveTexture = resolve_texture;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_resolve_level(mtl_render_pass_attachment_descriptor *descriptor,
+                                                         uint32_t resolve_level)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.resolveLevel = resolve_level;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.resolveLevel = resolve_level;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_resolve_slice(mtl_render_pass_attachment_descriptor *descriptor,
+                                                         uint32_t resolve_slice)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.resolveSlice = resolve_slice;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.resolveSlice = resolve_slice;
+ }
+ 
+ void
+ mtl_render_pass_attachment_descriptor_set_resolve_depth_plane(mtl_render_pass_attachment_descriptor *descriptor,
+                                                               uint32_t resolve_depth_plane)
+ {
+-   @autoreleasepool {
+-      MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
+-      desc.resolveDepthPlane = resolve_depth_plane;
+-   }
++   MTLRenderPassAttachmentDescriptor *desc = (MTLRenderPassAttachmentDescriptor *)descriptor;
++   desc.resolveDepthPlane = resolve_depth_plane;
+ }
+ 
+ void
+ mtl_render_pass_descriptor_set_render_target_array_length(mtl_render_pass_descriptor *descriptor,
+                                                           uint32_t length)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      desc.renderTargetArrayLength = length;
+-   }
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   desc.renderTargetArrayLength = length;
+ }
+ 
+ void
+ mtl_render_pass_descriptor_set_render_target_width(mtl_render_pass_descriptor *descriptor,
+                                                    uint32_t width)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      desc.renderTargetWidth = width;
+-   }
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   desc.renderTargetWidth = width;
+ }
+ 
+ void
+ mtl_render_pass_descriptor_set_render_target_height(mtl_render_pass_descriptor *descriptor,
+                                                     uint32_t height)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      desc.renderTargetHeight = height;
+-   }
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   desc.renderTargetHeight = height;
+ }
+ 
+ void
+ mtl_render_pass_descriptor_set_default_raster_sample_count(mtl_render_pass_descriptor *descriptor,
+                                                            uint32_t sample_count)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      desc.defaultRasterSampleCount = sample_count;
+-   }
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   desc.defaultRasterSampleCount = sample_count;
+ }
+ 
+ void
+@@ -245,17 +203,15 @@
+    const struct mtl_sample_position *positions,
+    uint32_t count)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      if (count > 0) {
+-         MTLSamplePosition pos[count];
+-         for (uint32_t i = 0; i < count; i++) {
+-            pos[i] = MTLSamplePositionMake(positions[i].x, positions[i].y);
+-         }
+-         [desc setSamplePositions:pos count:count];
+-      } else {
+-         [desc setSamplePositions:NULL count:count];
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   if (count > 0) {
++      MTLSamplePosition pos[count];
++      for (uint32_t i = 0; i < count; i++) {
++         pos[i] = MTLSamplePositionMake(positions[i].x, positions[i].y);
+       }
++      [desc setSamplePositions:pos count:count];
++   } else {
++      [desc setSamplePositions:NULL count:count];
+    }
+ }
+ 
+@@ -263,11 +219,9 @@
+ mtl_render_pass_descriptor_set_visibility_buffer(mtl_render_pass_descriptor *descriptor,
+                                                  mtl_buffer *visibility_buffer)
+ {
+-   @autoreleasepool {
+-      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
+-      id<MTLBuffer> buffer = (id<MTLBuffer>)visibility_buffer;
+-      desc.visibilityResultBuffer = buffer;
+-   }
++   MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++   id<MTLBuffer> buffer = (id<MTLBuffer>)visibility_buffer;
++   desc.visibilityResultBuffer = buffer;
+ }
+ 
+ void
+@@ -318,55 +272,43 @@
+ void
+ mtl_stencil_descriptor_set_stencil_failure_operation(mtl_stencil_descriptor *descriptor, VkStencilOp op)
+ {
+-   @autoreleasepool {
+-      MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
+-      desc.stencilFailureOperation = map_vk_stencil_op_to_mtl_stencil_operation(op);
+-   }
++   MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
++   desc.stencilFailureOperation = map_vk_stencil_op_to_mtl_stencil_operation(op);
+ }
+ 
+ void
+ mtl_stencil_descriptor_set_depth_failure_operation(mtl_stencil_descriptor *descriptor, VkStencilOp op)
+ {
+-   @autoreleasepool {
+-      MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
+-      desc.depthFailureOperation = map_vk_stencil_op_to_mtl_stencil_operation(op);
+-   }
++   MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
++   desc.depthFailureOperation = map_vk_stencil_op_to_mtl_stencil_operation(op);
+ }
+ 
+ void
+ mtl_stencil_descriptor_set_depth_stencil_pass_operation(mtl_stencil_descriptor *descriptor, VkStencilOp op)
+ {
+-   @autoreleasepool {
+-      MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
+-      desc.depthStencilPassOperation = map_vk_stencil_op_to_mtl_stencil_operation(op);
+-   }
++   MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
++   desc.depthStencilPassOperation = map_vk_stencil_op_to_mtl_stencil_operation(op);
+ }
+ 
+ void
+ mtl_stencil_descriptor_set_stencil_compare_function(mtl_stencil_descriptor *descriptor, VkCompareOp op)
+ {
+-   @autoreleasepool {
+-      MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
+-      desc.stencilCompareFunction = (MTLCompareFunction)vk_compare_op_to_mtl_compare_function(op);
+-   }
++   MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
++   desc.stencilCompareFunction = (MTLCompareFunction)vk_compare_op_to_mtl_compare_function(op);
+ }
+ 
+ void
+ mtl_stencil_descriptor_set_read_mask(mtl_stencil_descriptor *descriptor, uint32_t mask)
+ {
+-   @autoreleasepool {
+-      MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
+-      desc.readMask = mask;
+-   }
++   MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
++   desc.readMask = mask;
+ }
+ 
+ void
+ mtl_stencil_descriptor_set_write_mask(mtl_stencil_descriptor *descriptor, uint32_t mask)
+ {
+-   @autoreleasepool {
+-      MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
+-      desc.writeMask = mask;
+-   }
++   MTLStencilDescriptor *desc = (MTLStencilDescriptor *)descriptor;
++   desc.writeMask = mask;
+ }
+ 
+ /* Depth stencil descriptor */
+@@ -381,37 +323,29 @@
+ void
+ mtl_depth_stencil_descriptor_set_depth_compare_function(mtl_depth_stencil_descriptor *descriptor, VkCompareOp op)
+ {
+-   @autoreleasepool {
+-      MTLDepthStencilDescriptor *desc = (MTLDepthStencilDescriptor *)descriptor;
+-      desc.depthCompareFunction = (MTLCompareFunction)vk_compare_op_to_mtl_compare_function(op);
+-   }
++   MTLDepthStencilDescriptor *desc = (MTLDepthStencilDescriptor *)descriptor;
++   desc.depthCompareFunction = (MTLCompareFunction)vk_compare_op_to_mtl_compare_function(op);
+ }
+ 
+ void
+ mtl_depth_stencil_descriptor_set_depth_write_enabled(mtl_depth_stencil_descriptor *descriptor, bool enable_write)
+ {
+-   @autoreleasepool {
+-      MTLDepthStencilDescriptor *desc = (MTLDepthStencilDescriptor *)descriptor;
+-      desc.depthWriteEnabled = enable_write;
+-   }
++   MTLDepthStencilDescriptor *desc = (MTLDepthStencilDescriptor *)descriptor;
++   desc.depthWriteEnabled = enable_write;
+ }
+ 
+ void
+ mtl_depth_stencil_descriptor_set_back_face_stencil(mtl_depth_stencil_descriptor *descriptor, mtl_stencil_descriptor *stencil_descriptor)
+ {
+-   @autoreleasepool {
+-      MTLDepthStencilDescriptor *desc = (MTLDepthStencilDescriptor *)descriptor;
+-      desc.backFaceStencil = (MTLStencilDescriptor *)stencil_descriptor;
+-   }
++   MTLDepthStencilDescriptor *desc = (MTLDepthStencilDescriptor *)descriptor;
++   desc.backFaceStencil = (MTLStencilDescriptor *)stencil_descriptor;
+ }
+ 
+ void
+ mtl_depth_stencil_descriptor_set_front_face_stencil(mtl_depth_stencil_descriptor *descriptor, mtl_stencil_descriptor *stencil_descriptor)
+ {
+-   @autoreleasepool {
+-      MTLDepthStencilDescriptor *desc = (MTLDepthStencilDescriptor *)descriptor;
+-      desc.frontFaceStencil = (MTLStencilDescriptor *)stencil_descriptor;
+-   }
++   MTLDepthStencilDescriptor *desc = (MTLDepthStencilDescriptor *)descriptor;
++   desc.frontFaceStencil = (MTLStencilDescriptor *)stencil_descriptor;
+ }
+ 
+ mtl_depth_stencil_state *
+diff --git a/src/kosmickrisp/bridge/mtl_residency_set.m b/src/kosmickrisp/bridge/mtl_residency_set.m
+index eeca751..0b84f7e 100644
+--- a/src/kosmickrisp/bridge/mtl_residency_set.m
++++ b/src/kosmickrisp/bridge/mtl_residency_set.m
+@@ -32,47 +32,37 @@
+ mtl_residency_set_add_allocation(mtl_residency_set *residency_set,
+                                  mtl_allocation *allocation)
+ {
+-   @autoreleasepool {
+-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+-      id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
+-      [set addAllocation:alloc];
+-   }
++   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
++   id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
++   [set addAllocation:alloc];
+ }
+ 
+ void
+ mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
+                                     mtl_allocation *allocation)
+ {
+-   @autoreleasepool {
+-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+-      id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
+-      [set removeAllocation:alloc];
+-   }
++   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
++   id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
++   [set removeAllocation:alloc];
+ }
+ 
+ void
+ mtl_residency_set_commit(mtl_residency_set *residency_set)
+ {
+-   @autoreleasepool {
+-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+-      [set commit];
+-   }
++   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
++   [set commit];
+ }
+ 
+ void
+ mtl_residency_set_request_residency(mtl_residency_set *residency_set)
+ {
+-   @autoreleasepool {
+-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+-      [set requestResidency];
+-   }
++   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
++   [set requestResidency];
+ }
+ 
+ void
+ mtl_residency_set_end_residency(mtl_residency_set *residency_set)
+ {
+-   @autoreleasepool {
+-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+-      [set endResidency];
+-   }
++   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
++   [set endResidency];
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 47a52cf..2855486 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -433,6 +433,8 @@ cs_end(struct kk_cmd_buffer *cmd)
+ void
+ kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd, uint64_t addr)
+ {
++   if (cmd->state.root_addr == addr)
++      return;
+    mtl_set_address(cmd->argument_table, addr, 0u);
+    cmd->state.root_addr = addr;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index c443330..44bc6a4 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -381,6 +381,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (result != VK_SUCCESS)
+       goto fail_query_table;
+ 
++   kk_ds_state_cache_init(dev);
++
+    result = kk_device_init_lib(dev);
+    if (result != VK_SUCCESS)
+       goto fail_sampler_heap;
+@@ -397,6 +399,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    return VK_SUCCESS;
+ 
+ fail_sampler_heap:
++   kk_ds_state_cache_finish(dev);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+ fail_query_table:
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+@@ -444,6 +447,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    kk_device_finish_meta(dev);
+    kk_device_finish_lib(dev);
+    kk_query_table_finish(dev, &dev->occlusion_queries);
++   kk_ds_state_cache_finish(dev);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
+ 
+@@ -494,6 +498,7 @@ kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_add_allocation(dev->residency_set.handle, heap);
++   __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -502,6 +507,7 @@ kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_remove_allocation(dev->residency_set.handle, heap);
++   __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -510,6 +516,7 @@ kk_device_add_buffer_to_residency_set(struct kk_device *dev, mtl_buffer *buffer)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_add_allocation(dev->residency_set.handle, buffer);
++   __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -519,15 +526,21 @@ kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_remove_allocation(dev->residency_set.handle, buffer);
++   __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+ void
+ kk_device_make_resources_resident(struct kk_device *dev)
+ {
++   if (!__atomic_load_n(&dev->residency_set.dirty, __ATOMIC_ACQUIRE))
++      return;
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_commit(dev->residency_set.handle);
+-   mtl_residency_set_request_residency(dev->residency_set.handle);
++   if (dev->residency_set.dirty) {
++      mtl_residency_set_commit(dev->residency_set.handle);
++      mtl_residency_set_request_residency(dev->residency_set.handle);
++      __atomic_store_n(&dev->residency_set.dirty, false, __ATOMIC_RELEASE);
++   }
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 19b2715..0c1eca5 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -31,6 +31,30 @@ struct vk_pipeline_cache;
+ struct kk_residency_set {
+    simple_mtx_t mutex;
+    mtl_residency_set *handle;
++   bool dirty;
++};
++
++struct kk_ds_stencil_key {
++   uint8_t fail;
++   uint8_t pass;
++   uint8_t depth_fail;
++   uint8_t compare;
++   uint32_t compare_mask;
++   uint32_t write_mask;
++};
++
++struct kk_ds_state_key {
++   uint8_t depth_write_enable;
++   uint8_t depth_compare_op;
++   uint8_t stencil_test_enable;
++   uint8_t pad;
++   struct kk_ds_stencil_key front;
++   struct kk_ds_stencil_key back;
++};
++
++struct kk_ds_state_cache {
++   simple_mtx_t lock;
++   struct hash_table *ht;
+ };
+ 
+ struct mtl_sampler_packed {
+@@ -87,6 +111,7 @@ struct kk_device {
+    struct vk_device_dispatch_table exposed_dispatch_table;
+ 
+    struct kk_sampler_heap samplers;
++   struct kk_ds_state_cache ds_cache;
+    struct kk_query_table occlusion_queries;
+ 
+    /* Track all heaps the user allocated so we can set them all as resident when
+@@ -135,6 +160,8 @@ void kk_device_add_buffer_to_residency_set(struct kk_device *dev,
+ void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+                                                 mtl_buffer *buffer);
+ void kk_device_make_resources_resident(struct kk_device *dev);
++void kk_ds_state_cache_init(struct kk_device *dev);
++void kk_ds_state_cache_finish(struct kk_device *dev);
+ 
+ /* Required to create a sampler */
+ mtl_sampler *kk_sampler_create(struct kk_device *dev,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 8fc595a..3b64de4 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1702,6 +1702,28 @@ kk_gather_ds_info(const struct vk_depth_stencil_state *ds, bool has_depth,
+    }
+ }
+ 
++DERIVE_HASH_TABLE(kk_ds_state_key);
++
++void
++kk_ds_state_cache_init(struct kk_device *dev)
++{
++   simple_mtx_init(&dev->ds_cache.lock, mtx_plain);
++   dev->ds_cache.ht = kk_ds_state_key_table_create(NULL);
++}
++
++void
++kk_ds_state_cache_finish(struct kk_device *dev)
++{
++   if (dev->ds_cache.ht) {
++      hash_table_foreach(dev->ds_cache.ht, entry) {
++         mtl_release((mtl_depth_stencil_state *)entry->data);
++      }
++      ralloc_free(dev->ds_cache.ht);
++      dev->ds_cache.ht = NULL;
++   }
++   simple_mtx_destroy(&dev->ds_cache.lock);
++}
++
+ mtl_depth_stencil_state *
+ kk_compile_depth_stencil_state(struct kk_device *device,
+                                const struct vk_depth_stencil_state *ds,
+@@ -1709,7 +1731,63 @@ kk_compile_depth_stencil_state(struct kk_device *device,
+ {
+    struct kk_shader_info info = {};
+    kk_gather_ds_info(ds, has_depth, has_stencil, &info);
+-   return kk_compile_ds_state(device, &info);
++
++   struct kk_ds_state_key key = {0};
++   key.depth_write_enable = info.vs.has_depth_write ? 1u : 0u;
++   key.depth_compare_op = (uint8_t)info.vs.depth_compare_op;
++   key.stencil_test_enable = info.vs.has_stencil_test ? 1u : 0u;
++   if (info.vs.has_stencil_test) {
++      key.front.fail = (uint8_t)info.vs.stencil_front.fail;
++      key.front.pass = (uint8_t)info.vs.stencil_front.pass;
++      key.front.depth_fail = (uint8_t)info.vs.stencil_front.depth_fail;
++      key.front.compare = (uint8_t)info.vs.stencil_front.compare;
++      key.front.compare_mask = info.vs.stencil_front.compare_mask;
++      key.front.write_mask = info.vs.stencil_front.write_mask;
++
++      key.back.fail = (uint8_t)info.vs.stencil_back.fail;
++      key.back.pass = (uint8_t)info.vs.stencil_back.pass;
++      key.back.depth_fail = (uint8_t)info.vs.stencil_back.depth_fail;
++      key.back.compare = (uint8_t)info.vs.stencil_back.compare;
++      key.back.compare_mask = info.vs.stencil_back.compare_mask;
++      key.back.write_mask = info.vs.stencil_back.write_mask;
++   }
++
++   if (device->ds_cache.ht) {
++      simple_mtx_lock(&device->ds_cache.lock);
++      struct hash_entry *ent =
++         _mesa_hash_table_search(device->ds_cache.ht, &key);
++      if (ent) {
++         mtl_depth_stencil_state *cached =
++            (mtl_depth_stencil_state *)mtl_retain(ent->data);
++         simple_mtx_unlock(&device->ds_cache.lock);
++         return cached;
++      }
++      simple_mtx_unlock(&device->ds_cache.lock);
++   }
++
++   mtl_depth_stencil_state *state = kk_compile_ds_state(device, &info);
++   if (!state || !device->ds_cache.ht)
++      return state;
++
++   simple_mtx_lock(&device->ds_cache.lock);
++   struct hash_entry *ent = _mesa_hash_table_search(device->ds_cache.ht, &key);
++   if (ent) {
++      mtl_depth_stencil_state *cached =
++         (mtl_depth_stencil_state *)mtl_retain(ent->data);
++      simple_mtx_unlock(&device->ds_cache.lock);
++      mtl_release(state);
++      return cached;
++   }
++   if (device->ds_cache.ht->entries < 512u) {
++      struct kk_ds_state_key *stored =
++         ralloc(device->ds_cache.ht, struct kk_ds_state_key);
++      if (stored) {
++         *stored = key;
++         _mesa_hash_table_insert(device->ds_cache.ht, stored, mtl_retain(state));
++      }
++   }
++   simple_mtx_unlock(&device->ds_cache.lock);
++   return state;
+ }
+ 
+ /* Copies all msl shader data to the vertex and gathers information for pipeline

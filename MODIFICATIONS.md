@@ -1,0 +1,38 @@
+# GLaDiOS Modifications to BCD 0.1.1023
+
+This repository (`GeekerwanLab/bcd-games`) is maintained by **GeekerwanLab** as a standalone
+split of the BCD 0.1.1023 runtime host (`app/Madeira`, `madeira-d3d12`, `madeira-dock`,
+`build/`, `tools/`) for [**GeekerwanLab/GLaDiOS**](https://github.com/GeekerwanLab/GLaDiOS).
+Wine, FEX-Emu, and DXMT are maintained in `GeekerwanLab/wine`, `GeekerwanLab/fex`, and
+`GeekerwanLab/dxmt`.
+
+> Includes work from BCD by thebcd69 (`https://github.com/thebcd69/bcd-games`) and Madeira
+> by Will Faust (`https://github.com/willfaust/Madeira`).
+
+## Summary of GeekerwanLab Changes (2026-12-26)
+
+1. **Runtime, Graphics & Commercial-Game Integration**:
+   - Integrated GLaDiOS D3D12/Metal 4 backend, MetalFX/XeSS bridge, WASAPI/audio updates,
+     Launch/Steam integration, and stability optimizations.
+2. **GPL-3.0 + Madeira Converter Exception Compliance & Clean-Room Rewrites**:
+   - Adopted the Madeira Converter Exception (`LICENSE-EXCEPTION.md`) for GeekerwanLab original
+     contributions on 2026-12-26 and synchronized `app/Madeira/licenses/LICENSE-MADEIRA-EXCEPTION.txt`
+     and `app/Madeira/licenses/THIRD-PARTY-NOTICES.txt`.
+   - Replaced all three previously un-excepted third-party GPL-3.0 portions in the host binary
+     with clean-room GeekerwanLab implementations under **GPL-3.0-or-later with the Madeira
+     Converter Exception**:
+     - `app/Madeira/BCDSettingsSections.swift` (`BCDFolderPicker` and `chooseExternalFolder`);
+     - `app/Madeira/BCDGOG/BCDGOGContentV1.swift` (`v1Languages` and `v1LanguageCode`);
+     - `app/Madeira/BCDEpic/EpicCloudSaves.swift` (Epic DataStorage cloud-save wire format,
+       ChunkV4/manifest encoder, path resolver, sync planner, and atomic transfer logic).
+   - Replaced StosVPN-derived loopback constants in `app/GLaDiOS/Core/DeckLoopback.swift` with
+     clean-room GPL-3.0-or-later constants.
+3. **Repository Hygiene & Proprietary/Tarball Scrubbing**:
+   - Omitted proprietary Apple `libmetalirconverter.dylib` from Git (staged locally via
+     `build/madeira-d3d12/fetch-converter.sh` from Apple's official installer `.pkg`).
+   - Removed tracked third-party source tarballs (`ffmpeg-7.1.5.tar.xz`, `gnutls-3.8.9.tar.xz`,
+     `gmp-6.3.0.tar.xz`, `nettle-3.10.1.tar.gz`, `7z2605-src.tar.xz`) from Git and updated
+     `build/ffmpeg/build.sh`, `build/gnutls-ios/build.sh`, and `tools/build-7zip.py` to fetch
+     and SHA-256-verify them on demand.
+   - Scrubbed inherited upstream developer identifiers (`DEVELOPMENT_TEAM`) and local author
+     paths from `app/Madeira.xcodeproj/project.pbxproj` and `tests/x64/build.sh`.

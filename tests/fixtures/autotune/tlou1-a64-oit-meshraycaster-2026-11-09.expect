@@ -1,0 +1,14 @@
+{
+ "dialogs": [],
+ "end": {},
+ "matched": [
+  "tlou1-meshraycaster-guards",
+  "d3d12-a64-texture-atomic-read",
+  "gpu-reset-any-game"
+ ],
+ "next": [],
+ "note": "",
+ "outcome": "crashed",
+ "stage": 4,
+ "status": "known"
+}

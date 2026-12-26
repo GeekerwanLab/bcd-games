@@ -1,0 +1,1049 @@
+Subject: [PATCH 50/50] kosmickrisp: add class-matched ObjC IMP cache and render
+ encoder state dedup
+
+SPDX-License-Identifier: MIT
+
+Add atomic class-matched (Class, IMP) caches in mtl_argument_table.m and
+mtl_encoder.m with automatic objc_msgSend fallback for proxy/capture wrappers
+(disable with MADEIRA_KK_IMP_CACHE=0). Add kk_render_enc_cache on
+kk_cmd_buffer (zeroed in cs_start_render) to deduplicate scissor, viewport,
+PSO, DS, and scalar raster/depth states independently (disable with
+MADEIRA_KK_STATE_DEDUP=0). Fix kk_cmd_draw.c DS release/compile ordering to
+prevent pointer-reuse aliasing.
+
+diff --git a/src/kosmickrisp/bridge/mtl_argument_table.m b/src/kosmickrisp/bridge/mtl_argument_table.m
+index 8ba65b4..cc76220 100644
+--- a/src/kosmickrisp/bridge/mtl_argument_table.m
++++ b/src/kosmickrisp/bridge/mtl_argument_table.m
+@@ -9,6 +9,61 @@
+ #include <Metal/MTL4ArgumentTable.h>
+ #include <Metal/MTLDevice.h>
+ 
++#include <objc/message.h>
++#include <objc/runtime.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++
++typedef void (*kk_arg_set_addr_imp)(id, SEL, uint64_t, NSUInteger);
++
++static _Atomic(int) g_kk_arg_imp_mode = -1;
++static pthread_mutex_t g_kk_arg_imp_lock = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic(Class) g_kk_arg_cls = NULL;
++static SEL g_kk_arg_sel_set_addr = NULL;
++static kk_arg_set_addr_imp g_kk_arg_fn_set_addr = NULL;
++
++static inline bool
++kk_arg_imp_cache_enabled(void)
++{
++   int mode = atomic_load_explicit(&g_kk_arg_imp_mode, memory_order_relaxed);
++   if (__builtin_expect(mode < 0, 0)) {
++      const char *env = getenv("MADEIRA_KK_IMP_CACHE");
++      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      atomic_store_explicit(&g_kk_arg_imp_mode, mode, memory_order_relaxed);
++   }
++   return mode != 0;
++}
++
++static inline kk_arg_set_addr_imp
++kk_get_arg_set_addr_imp(id<MTL4ArgumentTable> table)
++{
++   if (__builtin_expect(!kk_arg_imp_cache_enabled(), 0))
++      return NULL;
++   Class cls = object_getClass(table);
++   Class cached = atomic_load_explicit(&g_kk_arg_cls, memory_order_acquire);
++   if (__builtin_expect(cls == cached, 1))
++      return g_kk_arg_fn_set_addr;
++   if (__builtin_expect(cached == NULL, 0)) {
++      pthread_mutex_lock(&g_kk_arg_imp_lock);
++      if (atomic_load_explicit(&g_kk_arg_cls, memory_order_relaxed) == NULL) {
++         SEL sel = @selector(setAddress:atIndex:);
++         IMP imp = class_getMethodImplementation(cls, sel);
++         if (imp && imp != _objc_msgForward &&
++             class_respondsToSelector(cls, sel)) {
++            g_kk_arg_sel_set_addr = sel;
++            g_kk_arg_fn_set_addr = (kk_arg_set_addr_imp)imp;
++            atomic_store_explicit(&g_kk_arg_cls, cls, memory_order_release);
++         }
++      }
++      pthread_mutex_unlock(&g_kk_arg_imp_lock);
++      if (cls == atomic_load_explicit(&g_kk_arg_cls, memory_order_acquire))
++         return g_kk_arg_fn_set_addr;
++   }
++   /* Proxy / capture / validation wrapper class mismatch: fall back safely. */
++   return NULL;
++}
++
+ mtl_argument_table_descriptor *
+ mtl_new_argument_table_descriptor()
+ {
+@@ -41,5 +96,10 @@
+ mtl_set_address(mtl_argument_table *table, uint64_t address, uint32_t binding)
+ {
+    id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
++   kk_arg_set_addr_imp fn = kk_get_arg_set_addr_imp(t);
++   if (__builtin_expect(fn != NULL, 1)) {
++      fn(t, g_kk_arg_sel_set_addr, address, binding);
++      return;
++   }
+    [t setAddress:address atIndex:binding];
+ }
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index f2f0017..1730835 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -6,7 +6,10 @@
+ 
+ #include "mtl_encoder.h"
+ 
++#include <objc/message.h>
++#include <objc/runtime.h>
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -16,6 +19,194 @@
+ #include <Metal/MTL4RenderCommandEncoder.h>
+ #include <Metal/MTLRenderPass.h>
+ 
++typedef void (*kk_enc_set_obj_imp)(id, SEL, id);
++typedef void (*kk_enc_barrier_enc_imp)(id, SEL, MTLStages, MTLStages,
++                                       MTL4VisibilityOptions);
++typedef void (*kk_renc_set_arg_imp)(id, SEL, id, MTLRenderStages);
++typedef void (*kk_renc_vps_imp)(id, SEL, const MTLViewport *, NSUInteger);
++typedef void (*kk_renc_scs_imp)(id, SEL, const MTLScissorRect *, NSUInteger);
++typedef void (*kk_renc_stencil_ref_imp)(id, SEL, uint32_t, uint32_t);
++typedef void (*kk_renc_fill_imp)(id, SEL, MTLTriangleFillMode);
++typedef void (*kk_renc_wind_imp)(id, SEL, MTLWinding);
++typedef void (*kk_renc_cull_imp)(id, SEL, MTLCullMode);
++typedef void (*kk_renc_bias_imp)(id, SEL, float, float, float);
++typedef void (*kk_renc_clip_imp)(id, SEL, MTLDepthClipMode);
++typedef void (*kk_renc_bounds_imp)(id, SEL, float, float);
++typedef void (*kk_renc_vis_imp)(id, SEL, MTLVisibilityResultMode, NSUInteger);
++typedef void (*kk_renc_draw_imp)(id, SEL, MTLPrimitiveType, NSUInteger,
++                                 NSUInteger, NSUInteger, NSUInteger);
++typedef void (*kk_renc_draw_idx_imp)(id, SEL, MTLPrimitiveType, NSUInteger,
++                                     MTLIndexType, MTLGPUAddress, NSUInteger,
++                                     NSUInteger, NSInteger, NSUInteger);
++typedef void (*kk_renc_draw_ind_imp)(id, SEL, MTLPrimitiveType, MTLGPUAddress);
++typedef void (*kk_renc_draw_idx_ind_imp)(id, SEL, MTLPrimitiveType,
++                                         MTLIndexType, MTLGPUAddress,
++                                         NSUInteger, MTLGPUAddress);
++typedef void (*kk_cenc_disp_imp)(id, SEL, MTLSize, MTLSize);
++typedef void (*kk_cenc_disp_ind_tg_imp)(id, SEL, MTLGPUAddress, MTLSize);
++typedef void (*kk_cenc_disp_ind_th_imp)(id, SEL, MTLGPUAddress);
++
++struct kk_renc_imps {
++   SEL sel_pso, sel_ds, sel_arg, sel_vps, sel_scs, sel_stref;
++   SEL sel_fill, sel_wind, sel_cull, sel_bias, sel_clip, sel_bounds, sel_vis;
++   SEL sel_draw, sel_draw_idx, sel_draw_ind, sel_draw_idx_ind, sel_barrier;
++   kk_enc_set_obj_imp fn_pso;
++   kk_enc_set_obj_imp fn_ds;
++   kk_renc_set_arg_imp fn_arg;
++   kk_renc_vps_imp fn_vps;
++   kk_renc_scs_imp fn_scs;
++   kk_renc_stencil_ref_imp fn_stref;
++   kk_renc_fill_imp fn_fill;
++   kk_renc_wind_imp fn_wind;
++   kk_renc_cull_imp fn_cull;
++   kk_renc_bias_imp fn_bias;
++   kk_renc_clip_imp fn_clip;
++   kk_renc_bounds_imp fn_bounds;
++   kk_renc_vis_imp fn_vis;
++   kk_renc_draw_imp fn_draw;
++   kk_renc_draw_idx_imp fn_draw_idx;
++   kk_renc_draw_ind_imp fn_draw_ind;
++   kk_renc_draw_idx_ind_imp fn_draw_idx_ind;
++   kk_enc_barrier_enc_imp fn_barrier;
++};
++
++struct kk_cenc_imps {
++   SEL sel_pso, sel_arg, sel_disp, sel_disp_ind_tg, sel_disp_ind_th;
++   SEL sel_barrier;
++   kk_enc_set_obj_imp fn_pso;
++   kk_enc_set_obj_imp fn_arg;
++   kk_cenc_disp_imp fn_disp;
++   kk_cenc_disp_ind_tg_imp fn_disp_ind_tg;
++   kk_cenc_disp_ind_th_imp fn_disp_ind_th;
++   kk_enc_barrier_enc_imp fn_barrier;
++};
++
++static _Atomic(int) g_kk_enc_imp_mode = -1;
++static pthread_mutex_t g_kk_renc_imp_lock = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic(Class) g_kk_renc_cls = NULL;
++static struct kk_renc_imps g_kk_renc_imps;
++
++static pthread_mutex_t g_kk_cenc_imp_lock = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic(Class) g_kk_cenc_cls = NULL;
++static struct kk_cenc_imps g_kk_cenc_imps;
++
++static inline bool
++kk_enc_imp_cache_enabled(void)
++{
++   int mode = atomic_load_explicit(&g_kk_enc_imp_mode, memory_order_relaxed);
++   if (__builtin_expect(mode < 0, 0)) {
++      const char *env = getenv("MADEIRA_KK_IMP_CACHE");
++      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      atomic_store_explicit(&g_kk_enc_imp_mode, mode, memory_order_relaxed);
++   }
++   return mode != 0;
++}
++
++static inline IMP
++kk_lookup_direct_imp(Class cls, SEL sel)
++{
++   if (!class_respondsToSelector(cls, sel))
++      return NULL;
++   IMP imp = class_getMethodImplementation(cls, sel);
++   if (!imp || imp == _objc_msgForward)
++      return NULL;
++   return imp;
++}
++
++static inline const struct kk_renc_imps *
++kk_get_renc_imps(id<MTL4RenderCommandEncoder> enc)
++{
++   if (__builtin_expect(!kk_enc_imp_cache_enabled(), 0))
++      return NULL;
++   Class cls = object_getClass(enc);
++   Class cached = atomic_load_explicit(&g_kk_renc_cls, memory_order_acquire);
++   if (__builtin_expect(cls == cached, 1))
++      return &g_kk_renc_imps;
++   if (__builtin_expect(cached == NULL, 0)) {
++      pthread_mutex_lock(&g_kk_renc_imp_lock);
++      if (atomic_load_explicit(&g_kk_renc_cls, memory_order_relaxed) == NULL) {
++         struct kk_renc_imps tmp = {0};
++         tmp.sel_pso = @selector(setRenderPipelineState:);
++         tmp.sel_ds = @selector(setDepthStencilState:);
++         tmp.sel_arg = @selector(setArgumentTable:atStages:);
++         tmp.sel_vps = @selector(setViewports:count:);
++         tmp.sel_scs = @selector(setScissorRects:count:);
++         tmp.sel_stref = @selector(setStencilFrontReferenceValue:backReferenceValue:);
++         tmp.sel_fill = @selector(setTriangleFillMode:);
++         tmp.sel_wind = @selector(setFrontFacingWinding:);
++         tmp.sel_cull = @selector(setCullMode:);
++         tmp.sel_bias = @selector(setDepthBias:slopeScale:clamp:);
++         tmp.sel_clip = @selector(setDepthClipMode:);
++         tmp.sel_bounds = @selector(setDepthTestMinBound:maxBound:);
++         tmp.sel_vis = @selector(setVisibilityResultMode:offset:);
++         tmp.sel_draw = @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:);
++         tmp.sel_draw_idx = @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:);
++         tmp.sel_draw_ind = @selector(drawPrimitives:indirectBuffer:);
++         tmp.sel_draw_idx_ind = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:);
++         tmp.sel_barrier = @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:);
++         tmp.fn_pso = (kk_enc_set_obj_imp)kk_lookup_direct_imp(cls, tmp.sel_pso);
++         tmp.fn_ds = (kk_enc_set_obj_imp)kk_lookup_direct_imp(cls, tmp.sel_ds);
++         tmp.fn_arg = (kk_renc_set_arg_imp)kk_lookup_direct_imp(cls, tmp.sel_arg);
++         tmp.fn_vps = (kk_renc_vps_imp)kk_lookup_direct_imp(cls, tmp.sel_vps);
++         tmp.fn_scs = (kk_renc_scs_imp)kk_lookup_direct_imp(cls, tmp.sel_scs);
++         tmp.fn_stref = (kk_renc_stencil_ref_imp)kk_lookup_direct_imp(cls, tmp.sel_stref);
++         tmp.fn_fill = (kk_renc_fill_imp)kk_lookup_direct_imp(cls, tmp.sel_fill);
++         tmp.fn_wind = (kk_renc_wind_imp)kk_lookup_direct_imp(cls, tmp.sel_wind);
++         tmp.fn_cull = (kk_renc_cull_imp)kk_lookup_direct_imp(cls, tmp.sel_cull);
++         tmp.fn_bias = (kk_renc_bias_imp)kk_lookup_direct_imp(cls, tmp.sel_bias);
++         tmp.fn_clip = (kk_renc_clip_imp)kk_lookup_direct_imp(cls, tmp.sel_clip);
++         tmp.fn_bounds = (kk_renc_bounds_imp)kk_lookup_direct_imp(cls, tmp.sel_bounds);
++         tmp.fn_vis = (kk_renc_vis_imp)kk_lookup_direct_imp(cls, tmp.sel_vis);
++         tmp.fn_draw = (kk_renc_draw_imp)kk_lookup_direct_imp(cls, tmp.sel_draw);
++         tmp.fn_draw_idx = (kk_renc_draw_idx_imp)kk_lookup_direct_imp(cls, tmp.sel_draw_idx);
++         tmp.fn_draw_ind = (kk_renc_draw_ind_imp)kk_lookup_direct_imp(cls, tmp.sel_draw_ind);
++         tmp.fn_draw_idx_ind = (kk_renc_draw_idx_ind_imp)kk_lookup_direct_imp(cls, tmp.sel_draw_idx_ind);
++         tmp.fn_barrier = (kk_enc_barrier_enc_imp)kk_lookup_direct_imp(cls, tmp.sel_barrier);
++         g_kk_renc_imps = tmp;
++         atomic_store_explicit(&g_kk_renc_cls, cls, memory_order_release);
++      }
++      pthread_mutex_unlock(&g_kk_renc_imp_lock);
++      if (cls == atomic_load_explicit(&g_kk_renc_cls, memory_order_acquire))
++         return &g_kk_renc_imps;
++   }
++   return NULL;
++}
++
++static inline const struct kk_cenc_imps *
++kk_get_cenc_imps(id<MTL4ComputeCommandEncoder> enc)
++{
++   if (__builtin_expect(!kk_enc_imp_cache_enabled(), 0))
++      return NULL;
++   Class cls = object_getClass(enc);
++   Class cached = atomic_load_explicit(&g_kk_cenc_cls, memory_order_acquire);
++   if (__builtin_expect(cls == cached, 1))
++      return &g_kk_cenc_imps;
++   if (__builtin_expect(cached == NULL, 0)) {
++      pthread_mutex_lock(&g_kk_cenc_imp_lock);
++      if (atomic_load_explicit(&g_kk_cenc_cls, memory_order_relaxed) == NULL) {
++         struct kk_cenc_imps tmp = {0};
++         tmp.sel_pso = @selector(setComputePipelineState:);
++         tmp.sel_arg = @selector(setArgumentTable:);
++         tmp.sel_disp = @selector(dispatchThreads:threadsPerThreadgroup:);
++         tmp.sel_disp_ind_tg = @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:);
++         tmp.sel_disp_ind_th = @selector(dispatchThreadsWithIndirectBuffer:);
++         tmp.sel_barrier = @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:);
++         tmp.fn_pso = (kk_enc_set_obj_imp)kk_lookup_direct_imp(cls, tmp.sel_pso);
++         tmp.fn_arg = (kk_enc_set_obj_imp)kk_lookup_direct_imp(cls, tmp.sel_arg);
++         tmp.fn_disp = (kk_cenc_disp_imp)kk_lookup_direct_imp(cls, tmp.sel_disp);
++         tmp.fn_disp_ind_tg = (kk_cenc_disp_ind_tg_imp)kk_lookup_direct_imp(cls, tmp.sel_disp_ind_tg);
++         tmp.fn_disp_ind_th = (kk_cenc_disp_ind_th_imp)kk_lookup_direct_imp(cls, tmp.sel_disp_ind_th);
++         tmp.fn_barrier = (kk_enc_barrier_enc_imp)kk_lookup_direct_imp(cls, tmp.sel_barrier);
++         g_kk_cenc_imps = tmp;
++         atomic_store_explicit(&g_kk_cenc_cls, cls, memory_order_release);
++      }
++      pthread_mutex_unlock(&g_kk_cenc_imp_lock);
++      if (cls == atomic_load_explicit(&g_kk_cenc_cls, memory_order_acquire))
++         return &g_kk_cenc_imps;
++   }
++   return NULL;
++}
++
+ static pthread_once_t g_light_barriers_once = PTHREAD_ONCE_INIT;
+ static int g_light_barriers_enabled = 1;
+ 
+@@ -72,8 +263,26 @@
+                                       bool alias_visibility)
+ {
+    id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++   MTL4VisibilityOptions vis = kk_barrier_visibility(alias_visibility);
++   if (__builtin_expect(kk_enc_imp_cache_enabled(), 1)) {
++      Class cls = object_getClass(enc);
++      if (cls == atomic_load_explicit(&g_kk_renc_cls, memory_order_acquire) &&
++          g_kk_renc_imps.fn_barrier) {
++         g_kk_renc_imps.fn_barrier(enc, g_kk_renc_imps.sel_barrier,
++                                   (MTLStages)after_stages,
++                                   (MTLStages)before_queue_stages, vis);
++         return;
++      }
++      if (cls == atomic_load_explicit(&g_kk_cenc_cls, memory_order_acquire) &&
++          g_kk_cenc_imps.fn_barrier) {
++         g_kk_cenc_imps.fn_barrier(enc, g_kk_cenc_imps.sel_barrier,
++                                   (MTLStages)after_stages,
++                                   (MTLStages)before_queue_stages, vis);
++         return;
++      }
++   }
+    [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_queue_stages
+-        visibilityOptions:kk_barrier_visibility(alias_visibility)];
++        visibilityOptions:vis];
+ }
+ 
+ void
+@@ -249,6 +458,11 @@
+ {
+    id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+    id<MTLComputePipelineState> state = (id<MTLComputePipelineState>)state_handle;
++   const struct kk_cenc_imps *imps = kk_get_cenc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_pso, 1)) {
++      imps->fn_pso(enc, imps->sel_pso, state);
++      return;
++   }
+    [enc setComputePipelineState:state];
+ }
+ 
+@@ -258,6 +472,11 @@
+ {
+    id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
+    id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
++   const struct kk_cenc_imps *imps = kk_get_cenc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_arg, 1)) {
++      imps->fn_arg(enc, imps->sel_arg, t);
++      return;
++   }
+    [enc setArgumentTable:t];
+ }
+ 
+@@ -269,7 +488,11 @@
+    MTLSize thread_count = MTLSizeMake(grid_size.x, grid_size.y, grid_size.z);
+    MTLSize threads_per_threadgroup = MTLSizeMake(local_size.x, local_size.y,
+                                                  local_size.z);
+-
++   const struct kk_cenc_imps *imps = kk_get_cenc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_disp, 1)) {
++      imps->fn_disp(enc, imps->sel_disp, thread_count, threads_per_threadgroup);
++      return;
++   }
+    [enc dispatchThreads:thread_count threadsPerThreadgroup:threads_per_threadgroup];
+ }
+ 
+@@ -282,7 +505,12 @@
+    MTLSize threads_per_threadgroup = MTLSizeMake(local_size.x,
+                                                  local_size.y,
+                                                  local_size.z);
+-
++   const struct kk_cenc_imps *imps = kk_get_cenc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_disp_ind_tg, 1)) {
++      imps->fn_disp_ind_tg(enc, imps->sel_disp_ind_tg, addr,
++                           threads_per_threadgroup);
++      return;
++   }
+    [enc dispatchThreadgroupsWithIndirectBuffer:addr threadsPerThreadgroup:threads_per_threadgroup];
+ }
+ 
+@@ -291,6 +519,11 @@
+                                           uint64_t addr)
+ {
+    id<MTL4ComputeCommandEncoder> enc = (id<MTL4ComputeCommandEncoder>)encoder;
++   const struct kk_cenc_imps *imps = kk_get_cenc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_disp_ind_th, 1)) {
++      imps->fn_disp_ind_th(enc, imps->sel_disp_ind_th, addr);
++      return;
++   }
+    [enc dispatchThreadsWithIndirectBuffer:addr];
+ }
+ 
+@@ -314,6 +547,11 @@
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+    MTLViewport *vps = (MTLViewport *)viewports;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_vps, 1)) {
++      imps->fn_vps(enc, imps->sel_vps, vps, count);
++      return;
++   }
+    [enc setViewports:vps count:count];
+ }
+ 
+@@ -323,6 +561,11 @@
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+    MTLScissorRect *rects = (MTLScissorRect *)scissor_rects;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_scs, 1)) {
++      imps->fn_scs(enc, imps->sel_scs, rects, count);
++      return;
++   }
+    [enc setScissorRects:rects count:count];
+ }
+ 
+@@ -332,6 +575,11 @@
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+    id<MTLRenderPipelineState> pipe = (id<MTLRenderPipelineState>)pipeline;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_pso, 1)) {
++      imps->fn_pso(enc, imps->sel_pso, pipe);
++      return;
++   }
+    [enc setRenderPipelineState:pipe];
+ }
+ 
+@@ -341,6 +589,11 @@
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+    id<MTLDepthStencilState> s = (id<MTLDepthStencilState>)state;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_ds, 1)) {
++      imps->fn_ds(enc, imps->sel_ds, s);
++      return;
++   }
+    [enc setDepthStencilState:s];
+ }
+ 
+@@ -349,6 +602,11 @@
+                            uint32_t back)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_stref, 1)) {
++      imps->fn_stref(enc, imps->sel_stref, front, back);
++      return;
++   }
+    [enc setStencilFrontReferenceValue:front backReferenceValue:back];
+ }
+ 
+@@ -357,6 +615,11 @@
+                            enum mtl_triangle_fill_mode mode)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_fill, 1)) {
++      imps->fn_fill(enc, imps->sel_fill, (MTLTriangleFillMode)mode);
++      return;
++   }
+    [enc setTriangleFillMode:(MTLTriangleFillMode)mode];
+ }
+ 
+@@ -365,6 +628,11 @@
+                            enum mtl_winding winding)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_wind, 1)) {
++      imps->fn_wind(enc, imps->sel_wind, (MTLWinding)winding);
++      return;
++   }
+    [enc setFrontFacingWinding:(MTLWinding)winding];
+ }
+ 
+@@ -372,6 +640,11 @@
+ mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_cull, 1)) {
++      imps->fn_cull(enc, imps->sel_cull, (MTLCullMode)mode);
++      return;
++   }
+    [enc setCullMode:(MTLCullMode)mode];
+ }
+ 
+@@ -381,6 +654,11 @@
+                                size_t offset)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_vis, 1)) {
++      imps->fn_vis(enc, imps->sel_vis, (MTLVisibilityResultMode)mode, offset);
++      return;
++   }
+    [enc setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:offset];
+ }
+ 
+@@ -389,6 +667,11 @@
+                    float slope_scale, float clamp)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_bias, 1)) {
++      imps->fn_bias(enc, imps->sel_bias, depth_bias, slope_scale, clamp);
++      return;
++   }
+    [enc setDepthBias:depth_bias slopeScale:slope_scale clamp:clamp];
+ }
+ 
+@@ -397,6 +680,11 @@
+                         enum mtl_depth_clip_mode mode)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_clip, 1)) {
++      imps->fn_clip(enc, imps->sel_clip, (MTLDepthClipMode)mode);
++      return;
++   }
+    [enc setDepthClipMode:(MTLDepthClipMode)mode];
+ }
+ 
+@@ -404,6 +692,11 @@
+ mtl_set_depth_test_bounds(mtl_render_encoder *encoder, float min, float max)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_bounds, 1)) {
++      imps->fn_bounds(enc, imps->sel_bounds, min, max);
++      return;
++   }
+    [enc setDepthTestMinBound:min maxBound:max];
+ }
+ 
+@@ -427,6 +720,11 @@
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+    id<MTL4ArgumentTable> t = (id<MTL4ArgumentTable>)table;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_arg, 1)) {
++      imps->fn_arg(enc, imps->sel_arg, t, (MTLRenderStages)stages);
++      return;
++   }
+    [enc setArgumentTable:t atStages:(MTLRenderStages)stages];
+ }
+ 
+@@ -438,6 +736,12 @@
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+    MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_draw, 1)) {
++      imps->fn_draw(enc, imps->sel_draw, type, vertexStart, vertexCount,
++                    instanceCount, baseInstance);
++      return;
++   }
+    [enc drawPrimitives:type vertexStart:vertexStart vertexCount:vertexCount instanceCount:instanceCount baseInstance:baseInstance];
+ }
+ 
+@@ -453,6 +757,13 @@
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+    MTLIndexType ndx_type = (MTLIndexType)index_type;
+    MTLPrimitiveType primitive = (MTLPrimitiveType)primitve_type;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_draw_idx, 1)) {
++      imps->fn_draw_idx(enc, imps->sel_draw_idx, primitive, index_count,
++                        ndx_type, index_addr, index_buffer_length,
++                        instance_count, base_vertex, base_instance);
++      return;
++   }
+    [enc drawIndexedPrimitives:primitive
+                    indexCount:index_count
+                     indexType:ndx_type
+@@ -469,6 +780,12 @@
+                              uint64_t addr)
+ {
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_draw_ind, 1)) {
++      imps->fn_draw_ind(enc, imps->sel_draw_ind,
++                        (MTLPrimitiveType)primitve_type, addr);
++      return;
++   }
+    [enc drawPrimitives:(MTLPrimitiveType)primitve_type indirectBuffer:addr];
+ }
+ 
+@@ -483,6 +800,12 @@
+    id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
+    MTLPrimitiveType type = (MTLPrimitiveType)primitve_type;
+    MTLIndexType ndx_type = (MTLIndexType)index_type;
++   const struct kk_renc_imps *imps = kk_get_renc_imps(enc);
++   if (__builtin_expect(imps && imps->fn_draw_idx_ind, 1)) {
++      imps->fn_draw_idx_ind(enc, imps->sel_draw_idx_ind, type, ndx_type,
++                            index_addr, index_buffer_length, addr);
++      return;
++   }
+    [enc drawIndexedPrimitives:type
+                     indexType:ndx_type
+                   indexBuffer:index_addr
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index fa973c5..9879320 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -26,6 +26,23 @@
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++
++static int g_kk_state_dedup_mode = -1;
++
++bool
++kk_state_dedup_enabled(void)
++{
++   int mode = __atomic_load_n(&g_kk_state_dedup_mode, __ATOMIC_RELAXED);
++   if (__builtin_expect(mode < 0, 0)) {
++      const char *env = getenv("MADEIRA_KK_STATE_DEDUP");
++      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++      __atomic_store_n(&g_kk_state_dedup_mode, mode, __ATOMIC_RELAXED);
++   }
++   return mode != 0;
++}
++
+ static void
+ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+                          struct kk_descriptor_state *desc)
+@@ -289,6 +306,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
++   memset(&cmd->enc_cache, 0, sizeof(cmd->enc_cache));
+ 
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+    /* Starting a new render pass means we already flushed and no barrier is
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index d19db32..f064d3d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -257,6 +257,26 @@ struct kk_ts_stage_entry {
+    uint32_t index;
+ };
+ 
++struct kk_render_enc_cache {
++   bool pso_valid;
++   bool ds_valid;
++   mtl_render_pipeline_state *pso;
++   mtl_depth_stencil_state *ds;
++   uint32_t vp_count;
++   struct mtl_viewport viewports[KK_MAX_VIEWPORTS];
++   uint32_t scissor_count;
++   struct mtl_scissor_rect scissors[KK_MAX_VIEWPORTS];
++   bool cull_valid, winding_valid, fill_valid, clip_valid, bias_valid;
++   bool bounds_valid, stencil_ref_valid;
++   enum mtl_cull_mode cull;
++   enum mtl_winding winding;
++   enum mtl_triangle_fill_mode fill;
++   enum mtl_depth_clip_mode clip;
++   float bias_const, bias_slope, bias_clamp;
++   float bounds_min, bounds_max;
++   uint32_t stencil_front, stencil_back;
++};
++
+ struct kk_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
+@@ -295,6 +315,7 @@ struct kk_cmd_buffer {
+    } state;
+ 
+    struct kk_uploader uploader;
++   struct kk_render_enc_cache enc_cache;
+ 
+    /* Owned large BOs */
+    struct util_dynarray large_bos;
+@@ -342,6 +363,7 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
+    }
+ };
+ 
++bool kk_state_dedup_enabled(void);
+ void cs_start_render(struct kk_cmd_buffer *cmd);
+ mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
+ mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index e6448e8..a3a2270 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -761,6 +761,209 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
+    }
+ }
+ 
++static inline void
++kk_enc_set_scissor_rects(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
++                         struct mtl_scissor_rect *rects, uint32_t count)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled() && count <= KK_MAX_VIEWPORTS) {
++      if (c->scissor_count == count &&
++          memcmp(c->scissors, rects, count * sizeof(rects[0])) == 0)
++         return;
++      mtl_set_scissor_rects(enc, rects, count);
++      c->scissor_count = count;
++      memcpy(c->scissors, rects, count * sizeof(rects[0]));
++      return;
++   }
++   c->scissor_count = 0u;
++   mtl_set_scissor_rects(enc, rects, count);
++}
++
++static inline void
++kk_enc_set_viewports(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
++                     struct mtl_viewport *viewports, uint32_t count)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled() && count <= KK_MAX_VIEWPORTS) {
++      if (c->vp_count == count &&
++          memcmp(c->viewports, viewports, count * sizeof(viewports[0])) == 0)
++         return;
++      mtl_set_viewports(enc, viewports, count);
++      c->vp_count = count;
++      memcpy(c->viewports, viewports, count * sizeof(viewports[0]));
++      return;
++   }
++   c->vp_count = 0u;
++   mtl_set_viewports(enc, viewports, count);
++}
++
++static inline void
++kk_enc_set_pipeline_state(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
++                          mtl_render_pipeline_state *pso)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->pso_valid && c->pso == pso)
++         return;
++      mtl_render_set_pipeline_state(enc, pso);
++      c->pso_valid = true;
++      c->pso = pso;
++      return;
++   }
++   c->pso_valid = false;
++   mtl_render_set_pipeline_state(enc, pso);
++}
++
++static inline void
++kk_enc_set_depth_stencil_state(struct kk_cmd_buffer *cmd,
++                               mtl_render_encoder *enc,
++                               mtl_depth_stencil_state *ds)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->ds_valid && c->ds == ds)
++         return;
++      mtl_set_depth_stencil_state(enc, ds);
++      c->ds_valid = true;
++      c->ds = ds;
++      return;
++   }
++   c->ds_valid = false;
++   mtl_set_depth_stencil_state(enc, ds);
++}
++
++static inline void
++kk_enc_set_cull_mode(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
++                     enum mtl_cull_mode mode)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->cull_valid && c->cull == mode)
++         return;
++      mtl_set_cull_mode(enc, mode);
++      c->cull_valid = true;
++      c->cull = mode;
++      return;
++   }
++   c->cull_valid = false;
++   mtl_set_cull_mode(enc, mode);
++}
++
++static inline void
++kk_enc_set_front_face_winding(struct kk_cmd_buffer *cmd,
++                              mtl_render_encoder *enc,
++                              enum mtl_winding winding)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->winding_valid && c->winding == winding)
++         return;
++      mtl_set_front_face_winding(enc, winding);
++      c->winding_valid = true;
++      c->winding = winding;
++      return;
++   }
++   c->winding_valid = false;
++   mtl_set_front_face_winding(enc, winding);
++}
++
++static inline void
++kk_enc_set_triangle_fill_mode(struct kk_cmd_buffer *cmd,
++                              mtl_render_encoder *enc,
++                              enum mtl_triangle_fill_mode mode)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->fill_valid && c->fill == mode)
++         return;
++      mtl_set_triangle_fill_mode(enc, mode);
++      c->fill_valid = true;
++      c->fill = mode;
++      return;
++   }
++   c->fill_valid = false;
++   mtl_set_triangle_fill_mode(enc, mode);
++}
++
++static inline void
++kk_enc_set_depth_bias(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
++                      float bias_const, float bias_slope, float bias_clamp)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->bias_valid &&
++          memcmp(&c->bias_const, &bias_const, sizeof(bias_const)) == 0 &&
++          memcmp(&c->bias_slope, &bias_slope, sizeof(bias_slope)) == 0 &&
++          memcmp(&c->bias_clamp, &bias_clamp, sizeof(bias_clamp)) == 0)
++         return;
++      mtl_set_depth_bias(enc, bias_const, bias_slope, bias_clamp);
++      c->bias_valid = true;
++      c->bias_const = bias_const;
++      c->bias_slope = bias_slope;
++      c->bias_clamp = bias_clamp;
++      return;
++   }
++   c->bias_valid = false;
++   mtl_set_depth_bias(enc, bias_const, bias_slope, bias_clamp);
++}
++
++static inline void
++kk_enc_set_depth_clip_mode(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
++                           enum mtl_depth_clip_mode mode)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->clip_valid && c->clip == mode)
++         return;
++      mtl_set_depth_clip_mode(enc, mode);
++      c->clip_valid = true;
++      c->clip = mode;
++      return;
++   }
++   c->clip_valid = false;
++   mtl_set_depth_clip_mode(enc, mode);
++}
++
++static inline void
++kk_enc_set_depth_test_bounds(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
++                             float bounds_min, float bounds_max)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->bounds_valid &&
++          memcmp(&c->bounds_min, &bounds_min, sizeof(bounds_min)) == 0 &&
++          memcmp(&c->bounds_max, &bounds_max, sizeof(bounds_max)) == 0)
++         return;
++      mtl_set_depth_test_bounds(enc, bounds_min, bounds_max);
++      c->bounds_valid = true;
++      c->bounds_min = bounds_min;
++      c->bounds_max = bounds_max;
++      return;
++   }
++   c->bounds_valid = false;
++   mtl_set_depth_test_bounds(enc, bounds_min, bounds_max);
++}
++
++static inline void
++kk_enc_set_stencil_references(struct kk_cmd_buffer *cmd,
++                              mtl_render_encoder *enc, uint32_t front,
++                              uint32_t back)
++{
++   struct kk_render_enc_cache *c = &cmd->enc_cache;
++   if (kk_state_dedup_enabled()) {
++      if (c->stencil_ref_valid && c->stencil_front == front &&
++          c->stencil_back == back)
++         return;
++      mtl_set_stencil_references(enc, front, back);
++      c->stencil_ref_valid = true;
++      c->stencil_front = front;
++      c->stencil_back = back;
++      return;
++   }
++   c->stencil_ref_valid = false;
++   mtl_set_stencil_references(enc, front, back);
++}
++
+ static void
+ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
+ {
+@@ -796,7 +999,7 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
+    }
+ 
+    mtl_render_encoder *encoder = cs_get_render(cmd);
+-   mtl_set_scissor_rects(encoder, rects, count);
++   kk_enc_set_scissor_rects(cmd, encoder, rects, count);
+ 
+    count = MAX2(dyn->vp.viewport_count, 1);
+ 
+@@ -825,7 +1028,7 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
+       }
+    }
+ 
+-   mtl_set_viewports(encoder, viewports, count);
++   kk_enc_set_viewports(cmd, encoder, viewports, count);
+ }
+ 
+ static inline uint32_t
+@@ -880,10 +1083,10 @@ is_primitive_culled(VkPrimitiveTopology topology)
+ }
+ 
+ static void
+-set_empty_scissor(mtl_render_encoder *enc)
++set_empty_scissor(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
+ {
+    struct mtl_scissor_rect rect = {.x = 0u, .y = 0u, .width = 0u, .height = 0u};
+-   mtl_set_scissor_rects(enc, &rect, 1);
++   kk_enc_set_scissor_rects(cmd, enc, &rect, 1u);
+ }
+ 
+ #define IS_DIRTY(bit) BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_##bit)
+@@ -1021,21 +1224,26 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+         IS_DIRTY(DS_DEPTH_COMPARE_OP) | IS_DIRTY(DS_STENCIL_TEST_ENABLE) |
+         IS_DIRTY(DS_STENCIL_OP) | IS_DIRTY(DS_STENCIL_COMPARE_MASK) |
+         IS_DIRTY(DS_STENCIL_WRITE_MASK))) {
+-      kk_cmd_release_dynamic_ds_state(cmd);
+-
+       bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
+       bool has_stencil =
+          dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
+-      gfx->depth_stencil_state = kk_compile_depth_stencil_state(
++      mtl_depth_stencil_state *next_ds = kk_compile_depth_stencil_state(
+          device, &dyn->ds, has_depth, has_stencil);
+-      mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
++      if (next_ds != gfx->depth_stencil_state) {
++         /* Compile before releasing old DS to prevent allocator reuse aliasing. */
++         kk_cmd_release_dynamic_ds_state(cmd);
++         gfx->depth_stencil_state = next_ds;
++      } else if (next_ds) {
++         mtl_release(next_ds);
++      }
++      kk_enc_set_depth_stencil_state(cmd, enc, gfx->depth_stencil_state);
+    }
+ 
+    if (IS_SHADER_DIRTY(VERTEX)) {
+       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+-      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
++      kk_enc_set_pipeline_state(cmd, enc, vs->pipeline.gfx.render);
+       if (gfx->depth_stencil_state)
+-         mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
++         kk_enc_set_depth_stencil_state(cmd, enc, gfx->depth_stencil_state);
+    }
+ 
+    /* Merge tess info before GS construction since that depends on
+@@ -1309,7 +1517,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+ 
+    if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE)) {
+       if (dyn->rs.rasterizer_discard_enable) {
+-         set_empty_scissor(enc);
++         set_empty_scissor(cmd, enc);
+       } else {
+          /* Enforce setting the correct scissors */
+          BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+@@ -1330,10 +1538,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+       gfx->is_cull_front_and_back =
+          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK && culled;
+       if (gfx->is_cull_front_and_back) {
+-         set_empty_scissor(enc);
++         set_empty_scissor(cmd, enc);
+       } else {
+-         mtl_set_cull_mode(enc,
+-                           vk_front_face_to_mtl_cull_mode(dyn->rs.cull_mode));
++         kk_enc_set_cull_mode(
++            cmd, enc, vk_front_face_to_mtl_cull_mode(dyn->rs.cull_mode));
+          /* Enforce setting the correct scissors */
+          BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
+       }
+@@ -1360,27 +1568,28 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+          front_face_ccw ^=
+             dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+       }
+-      mtl_set_front_face_winding(enc, front_face_ccw
+-                                         ? MTL_WINDING_COUNTER_CLOCKWISE
+-                                         : MTL_WINDING_CLOCKWISE);
++      kk_enc_set_front_face_winding(cmd, enc,
++                                    front_face_ccw
++                                       ? MTL_WINDING_COUNTER_CLOCKWISE
++                                       : MTL_WINDING_CLOCKWISE);
+    }
+ 
+    /* Metal draws triangle edges natively. VK_POLYGON_MODE_POINT is a
+     * geometry shader built into the pipeline, which rasterizes points. */
+    if (IS_DIRTY(RS_POLYGON_MODE)) {
+-      mtl_set_triangle_fill_mode(enc,
+-                                 dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE
+-                                    ? MTL_TRIANGLE_FILL_MODE_LINES
+-                                    : MTL_TRIANGLE_FILL_MODE_FILL);
++      kk_enc_set_triangle_fill_mode(cmd, enc,
++                                    dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE
++                                       ? MTL_TRIANGLE_FILL_MODE_LINES
++                                       : MTL_TRIANGLE_FILL_MODE_FILL);
+    }
+ 
+    if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE)) {
+       if (dyn->rs.depth_bias.enable)
+-         mtl_set_depth_bias(enc, dyn->rs.depth_bias.constant_factor,
+-                            dyn->rs.depth_bias.slope_factor,
+-                            dyn->rs.depth_bias.clamp);
++         kk_enc_set_depth_bias(cmd, enc, dyn->rs.depth_bias.constant_factor,
++                               dyn->rs.depth_bias.slope_factor,
++                               dyn->rs.depth_bias.clamp);
+       else
+-         mtl_set_depth_bias(enc, 0.0f, 0.0f, 0.0f);
++         kk_enc_set_depth_bias(cmd, enc, 0.0f, 0.0f, 0.0f);
+    }
+ 
+    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
+@@ -1402,7 +1611,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+ 
+       enum mtl_depth_clip_mode mode =
+          clip ? MTL_DEPTH_CLIP_MODE_CLIP : MTL_DEPTH_CLIP_MODE_CLAMP;
+-      mtl_set_depth_clip_mode(enc, mode);
++      kk_enc_set_depth_clip_mode(cmd, enc, mode);
+ 
+       desc->root.draw.emulate_depth_clamp = clamp && clip;
+       desc->root.draw.emulate_viewport_z = !clamp && !clip;
+@@ -1437,12 +1646,12 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+       bool bounds_enable = dyn->ds.depth.bounds_test.enable;
+       float bounds_min = bounds_enable ? dyn->ds.depth.bounds_test.min : 0.0f;
+       float bounds_max = bounds_enable ? dyn->ds.depth.bounds_test.max : 1.0f;
+-      mtl_set_depth_test_bounds(enc, bounds_min, bounds_max);
++      kk_enc_set_depth_test_bounds(cmd, enc, bounds_min, bounds_max);
+    }
+ 
+    if (IS_DIRTY(DS_STENCIL_REFERENCE))
+-      mtl_set_stencil_references(
+-         enc, cmd->vk.dynamic_graphics_state.ds.stencil.front.reference,
++      kk_enc_set_stencil_references(
++         cmd, enc, cmd->vk.dynamic_graphics_state.ds.stencil.front.reference,
+          cmd->vk.dynamic_graphics_state.ds.stencil.back.reference);
+ 
+    if (IS_DIRTY(CB_BLEND_CONSTANTS)) {

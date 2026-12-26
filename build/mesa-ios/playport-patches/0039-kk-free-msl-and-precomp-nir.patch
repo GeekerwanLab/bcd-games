@@ -1,0 +1,423 @@
+Subject: [PATCH 39/42] kosmickrisp: free serialized MSL text and drop transient NIR cache refs
+SPDX-License-Identifier: MIT
+
+Release uncompressed MSL text after disk serialization/deserialization,
+track live VS/FS/CS shader counts, recognize only our empty marker in
+vk_pipeline_cache_load and retain ordinary raw cache objects, and evict precomp/raw NIR entries from the strong
+in-memory cache once written to disk_cache.
+
+---
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -39,6 +39,7 @@
+ #include "vk_graphics_state.h"
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
++#include "vk_pipeline_cache.h"
+
+ static nir_shader_compiler_options kk_gs_nir_options;
+
+@@ -887,6 +888,91 @@
+
+ static const struct vk_shader_ops kk_shader_ops;
+
++static once_flag kk_msl_free_once = ONCE_FLAG_INIT;
++static simple_mtx_t kk_msl_free_lock;
++static uint64_t kk_msl_freed_bytes;
++static uint32_t kk_msl_freed_ser, kk_msl_freed_deser;
++static uint32_t kk_live_shaders;
++static uint32_t kk_live_vs, kk_live_fs, kk_live_cs;
++static inline void kk_live_inc(mesa_shader_stage st) {
++   p_atomic_inc(&kk_live_shaders);
++   if (st == MESA_SHADER_VERTEX) p_atomic_inc(&kk_live_vs);
++   else if (st == MESA_SHADER_FRAGMENT) p_atomic_inc(&kk_live_fs);
++   else if (st == MESA_SHADER_COMPUTE) p_atomic_inc(&kk_live_cs);
++}
++static inline void kk_live_dec(mesa_shader_stage st) {
++   p_atomic_dec(&kk_live_shaders);
++   if (st == MESA_SHADER_VERTEX) p_atomic_dec(&kk_live_vs);
++   else if (st == MESA_SHADER_FRAGMENT) p_atomic_dec(&kk_live_fs);
++   else if (st == MESA_SHADER_COMPUTE) p_atomic_dec(&kk_live_cs);
++}
++
++static void
++kk_msl_free_init(void)
++{
++   simple_mtx_init(&kk_msl_free_lock, mtx_plain);
++}
++
++static size_t
++kk_msl_slot_free(struct msl_compile_data *data, bool measure)
++{
++   size_t freed = 0;
++   if (data->entrypoint_name) {
++      if (measure)
++         freed += strlen(data->entrypoint_name) + 1;
++      ralloc_free((void *)data->entrypoint_name);
++      data->entrypoint_name = NULL;
++   }
++   if (data->code) {
++      if (measure)
++         freed += strlen(data->code) + 1;
++      ralloc_free((void *)data->code);
++      data->code = NULL;
++   }
++   return freed;
++}
++
++static void
++kk_shader_free_msl(struct kk_shader *shader, int from_deser)
++{
++   call_once(&kk_msl_free_once, kk_msl_free_init);
++   simple_mtx_lock(&kk_msl_free_lock);
++
++   size_t freed = 0;
++   if (shader->info.stage == MESA_SHADER_VERTEX) {
++      u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
++         freed += kk_msl_slot_free(&shader->msl_data[i], from_deser >= 0);
++      }
++   }
++   struct msl_compile_data *gs_data[] = {&shader->gs_main, &shader->gs_count,
++                                         &shader->gs_pre};
++   for (unsigned i = 0; i < ARRAY_SIZE(gs_data); ++i) {
++      freed += kk_msl_slot_free(gs_data[i], from_deser >= 0);
++   }
++   freed += kk_msl_slot_free(&shader->msl_data[shader->info.stage], from_deser >= 0);
++
++   simple_mtx_unlock(&kk_msl_free_lock);
++
++   if (freed && from_deser >= 0) {
++      uint64_t total = p_atomic_add_return(&kk_msl_freed_bytes, freed);
++      if (from_deser)
++         p_atomic_inc(&kk_msl_freed_deser);
++      else
++         p_atomic_inc(&kk_msl_freed_ser);
++      uint32_t ser = p_atomic_read(&kk_msl_freed_ser);
++      uint32_t deser = p_atomic_read(&kk_msl_freed_deser);
++      if (((ser + deser) % 512u) == 0u) {
++         fprintf(stderr,
++                 "[kk-mem] freed MSL text: total=%.1f MB (ser=%u deser=%u live=%u vs=%u fs=%u cs=%u)\n",
++                 total / (1024.0 * 1024.0), ser, deser,
++                 p_atomic_read(&kk_live_shaders),
++                 p_atomic_read(&kk_live_vs),
++                 p_atomic_read(&kk_live_fs),
++                 p_atomic_read(&kk_live_cs));
++      }
++   }
++}
++
+ static void
+ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+                   const VkAllocationCallbacks *pAllocator)
+@@ -920,26 +1006,12 @@
+       if (pipe->gfx.gs_pre)
+          mtl_release(pipe->gfx.gs_pre);
+       pipe->gfx.gs = pipe->gfx.gs_count = pipe->gfx.gs_pre = NULL;
+-
+-      /* Serialization data. */
+-      u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
+-         struct msl_compile_data *data = &shader->msl_data[i];
+-         ralloc_free((void *)data->entrypoint_name);
+-         ralloc_free((void *)data->code);
+-      }
+-   }
+-
+-   struct msl_compile_data *gs_data[] = {&shader->gs_main, &shader->gs_count,
+-                                         &shader->gs_pre};
+-   for (unsigned i = 0; i < ARRAY_SIZE(gs_data); ++i) {
+-      ralloc_free((void *)gs_data[i]->entrypoint_name);
+-      ralloc_free((void *)gs_data[i]->code);
+-   }
+-
+-   struct msl_compile_data *data = &shader->msl_data[shader->info.stage];
+-   ralloc_free((void *)data->entrypoint_name);
+-   ralloc_free((void *)data->code);
+-
++   }
++
++   /* Serialization data (may already have been released after compile/serialize). */
++   kk_shader_free_msl(shader, -1);
++
++   kk_live_dec(shader->vk.stage);
+    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
+ }
+
+@@ -1226,6 +1298,7 @@
+       ralloc_free(nir);
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
++   kk_live_inc(stage);
+
+    gather_shader_info(shader, nir, state);
+
+@@ -2407,6 +2480,25 @@
+ {
+    struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
+
++   call_once(&kk_msl_free_once, kk_msl_free_init);
++   simple_mtx_lock(&kk_msl_free_lock);
++
++   if (shader->msl_data[shader->info.stage].code == NULL ||
++       shader->msl_data[shader->info.stage].entrypoint_name == NULL) {
++      simple_mtx_unlock(&kk_msl_free_lock);
++      return false;
++   }
++
++   if (shader->info.stage == MESA_SHADER_VERTEX) {
++      u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
++         if (shader->msl_data[stage].code == NULL ||
++             shader->msl_data[stage].entrypoint_name == NULL) {
++            simple_mtx_unlock(&kk_msl_free_lock);
++            return false;
++         }
++      }
++   }
++
+    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
+    kk_msl_serialize(shader, shader->info.stage, blob);
+    if (shader->info.stage == MESA_SHADER_VERTEX) {
+@@ -2422,6 +2514,13 @@
+       kk_msl_data_serialize(&shader->gs_pre, blob);
+    }
+
++   simple_mtx_unlock(&kk_msl_free_lock);
++
++   if (!blob->out_of_memory && vk_pipeline_cache_disk_io(blob)) {
++      /* Disk cache now owns the serialized MSL; drop the uncompressed copy. */
++      kk_shader_free_msl(shader, 0);
++   }
++
+    return !blob->out_of_memory;
+ }
+
+@@ -2472,12 +2571,12 @@
+       &dev->vk, &kk_shader_ops, info.stage, pAllocator, sizeof(*shader));
+    if (shader == NULL)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   kk_live_inc(info.stage);
++   shader->info = info;
+
+    VkResult result = kk_msl_deserialize(blob, info.stage, shader);
+    if (result != VK_SUCCESS)
+       goto fail;
+-
+-   shader->info = info;
+
+    if (shader->info.stage == MESA_SHADER_VERTEX) {
+       u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
+@@ -2510,6 +2609,11 @@
+
+    if (result != VK_SUCCESS)
+       goto fail;
++
++   /* Deserialized shaders already live in the disk/pipeline cache, and Metal
++    * has finished compiling them. Free the uncompressed MSL text immediately. */
++   if (vk_pipeline_cache_disk_io(blob))
++      kk_shader_free_msl(shader, 1);
+
+    *shader_out = &shader->vk;
+
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -834,6 +834,9 @@
+                                                  key_data, key_size, blob);
+ }
+
++static uint64_t vk_precomp_freed_bytes;
++static uint32_t vk_precomp_freed_count;
++
+ static void
+ vk_pipeline_precomp_shader_destroy(struct vk_device *device,
+                                    struct vk_pipeline_cache_object *obj)
+@@ -841,9 +844,19 @@
+    struct vk_pipeline_precomp_shader *shader =
+       vk_pipeline_precomp_shader_from_cache_obj(obj);
+
++   uint64_t sz = shader->nir_blob.size;
+    blob_finish(&shader->nir_blob);
+    vk_pipeline_cache_object_finish(&shader->cache_obj);
+    vk_free(&device->alloc, shader);
++
++   if (sz) {
++      uint64_t total = p_atomic_add_return(&vk_precomp_freed_bytes, sz);
++      uint32_t n = p_atomic_inc_return(&vk_precomp_freed_count);
++      if ((n % 512u) == 0u) {
++         fprintf(stderr, "[kk-mem] freed precomp NIR: total=%.1f MB (n=%u)\n",
++                 total / (1024.0 * 1024.0), n);
++      }
++   }
+ }
+
+ static nir_shader *
+@@ -921,6 +934,7 @@
+                                          &pipeline_precomp_shader_cache_ops,
+                                          NULL /* cache_hit */);
+       if (cache_obj != NULL) {
++         vk_pipeline_cache_drop_object(cache, cache_obj);
+          stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
+          return VK_SUCCESS;
+       }
+@@ -977,6 +991,7 @@
+    if (cache != NULL) {
+       struct vk_pipeline_cache_object *cache_obj = &stage->precomp->cache_obj;
+       cache_obj = vk_pipeline_cache_add_object(cache, cache_obj);
++      vk_pipeline_cache_drop_object(cache, cache_obj);
+       stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
+    }
+
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -265,6 +265,13 @@
+ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
+                              struct vk_pipeline_cache_object *object);
+
++bool
++vk_pipeline_cache_disk_io(const void *stream);
++
++void
++vk_pipeline_cache_drop_object(struct vk_pipeline_cache *cache,
++                              struct vk_pipeline_cache_object *object);
++
+ /** Creates and inserts an object into the pipeline cache
+  *
+  * This function takes serialized data and emplaces the deserialized object
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -36,6 +36,9 @@
+ #include "util/disk_cache.h"
+ #include "util/hash_table.h"
+ #include "util/set.h"
++#include "c11/threads.h"
++#include "util/disk_cache_os.h"
++#include <stdlib.h>
+
+ #define vk_pipeline_cache_log(cache, ...)                                      \
+    if (cache->base.client_visible)                                             \
+@@ -49,6 +52,44 @@
+
+    return cache->base.device->physical->disk_cache;
+ }
++
++/* Only a real disk-cache transaction may discard the reusable MSL.
++ * Size queries, pipeline binaries and debug round trips use the same
++ * serializer. Scope the opt-in to this thread and the exact stream. */
++static _Thread_local const void *disk_io_stream;
++static once_flag disk_config_once = ONCE_FLAG_INIT;
++static uint32_t sentinel_bytes = 131072;
++
++static void
++init_disk_config(void)
++{
++   const char *env = getenv("MADEIRA_KK_PC_SENTINEL_BYTES");
++   if (env && *env) {
++      char *end;
++      unsigned long value = strtoul(env, &end, 0);
++      if (end != env && !*end && value <= 4UL * 1024UL * 1024UL)
++         sentinel_bytes = (uint32_t)value;
++   }
++}
++
++static bool
++use_disk_cache(const struct vk_pipeline_cache *cache)
++{
++   call_once(&disk_config_once, init_disk_config);
++   struct disk_cache *disk = get_disk_cache(cache);
++   return sentinel_bytes && !cache->skip_disk_cache && disk &&
++          !disk->path_init_failed && disk->path;
++}
++
++bool
++vk_pipeline_cache_disk_io(const void *stream)
++{
++   return stream && stream == disk_io_stream;
++}
++
++static const uint8_t sentinel_key[16] = {
++   'K','K','D','C','A','R','C','H','V','1', 0, 0, 0, 0, 0, 1
++};
+
+ static bool
+ vk_raw_data_cache_object_serialize(struct vk_pipeline_cache_object *object,
+@@ -272,8 +313,11 @@
+    struct blob_reader reader;
+    blob_reader_init(&reader, data, data_size);
+
++   const void *saved = disk_io_stream;
++   disk_io_stream = use_disk_cache(cache) ? &reader : NULL;
+    struct vk_pipeline_cache_object *object =
+       ops->deserialize(cache, key_data, key_size, &reader);
++   disk_io_stream = saved;
+
+    if (object == NULL)
+       return NULL;
+@@ -444,7 +488,11 @@
+          struct blob blob;
+          blob_init(&blob);
+
+-         if (object->ops->serialize(object, &blob) && !blob.out_of_memory) {
++         const void *saved = disk_io_stream;
++         disk_io_stream = use_disk_cache(cache) ? &blob : NULL;
++         bool serialized = object->ops->serialize(object, &blob);
++         disk_io_stream = saved;
++         if (serialized && !blob.out_of_memory) {
+             cache_key cache_key;
+             disk_cache_compute_key(disk_cache, object->key_data,
+                                    object->key_size, cache_key);
+@@ -457,6 +505,24 @@
+    }
+
+    return inserted;
++}
++
++void
++vk_pipeline_cache_drop_object(struct vk_pipeline_cache *cache,
++                              struct vk_pipeline_cache_object *object)
++{
++   /* When the disk cache holds the serialized copy, evict large transient
++    * objects (such as precompiled NIR blobs) from the strong in-memory cache.
++    * The caller keeps its own reference until compilation finishes. */
++   if (cache == NULL || cache->weak_ref || !use_disk_cache(cache) ||
++       object == NULL)
++      return;
++
++   uint32_t hash = object_key_hash(object);
++   vk_pipeline_cache_lock(cache);
++   if (cache->object_cache)
++      vk_pipeline_cache_remove_object(cache, hash, object);
++   vk_pipeline_cache_unlock(cache);
+ }
+
+ struct vk_pipeline_cache_object *
+@@ -539,6 +605,7 @@
+
+    struct vk_pipeline_cache_object *cached =
+       vk_pipeline_cache_add_object(cache, &data_obj->base);
++   vk_pipeline_cache_drop_object(cache, cached);
+    vk_pipeline_cache_object_unref(cache->base.device, cached);
+ }
+
+@@ -570,7 +637,11 @@
+    if (import_ops == NULL || type < 0)
+       return NULL;
+
+-   return import_ops[type];
++   for (int32_t i = 0; import_ops[i]; i++) {
++      if (i == type)
++         return import_ops[i];
++   }
++   return NULL;
+ }
+
+ static void
+@@ -601,6 +672,11 @@
+
+       const struct vk_pipeline_cache_object_ops *ops =
+          find_ops_for_type(cache->base.device->physical, type);
++      /* Mesa also uses type -1 to defer decoding ordinary raw objects. */
++      if ((type == -1 && key_size == sizeof(sentinel_key) &&
++           !memcmp(key_data, sentinel_key, sizeof(sentinel_key))) ||
++          (ops == NULL && type != -1))
++         continue;
+
+       struct vk_pipeline_cache_object *object =
+          vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,

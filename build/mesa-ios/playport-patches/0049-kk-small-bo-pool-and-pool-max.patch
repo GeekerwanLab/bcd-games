@@ -1,0 +1,470 @@
+Subject: [PATCH 49/50] kosmickrisp: pool small cmd/event BOs in shared MTLHeaps and
+ fix pool cap off-by-one
+
+SPDX-License-Identifier: MIT
+
+Fix kk_cmd_pool.c:79 (> KK_CMD_POOL_BO_MAX -> >=) off-by-one cache limit.
+Add a two-tier small BO shared MTLHeap slab pool (default on, disable with
+MADEIRA_KK_BO_POOL=0): 128 KB cmd BOs share 4 MB heaps (per-slot mtl_buffer,
+32 slots) and <=256 B BOs such as 4 B VkEvent share 64 KB slabs (256 slots).
+Strictly excludes vkAllocateMemory, opaque_fd, vm_remap, and large allocations.
+Destroys remaining slabs in kk_DestroyDevice before releasing the residency set.
+
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index 38c29a0..d3b6308 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -13,6 +13,260 @@
+ 
+ #include "util/u_memory.h"
+ 
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++static pthread_once_t g_bo_pool_once = PTHREAD_ONCE_INIT;
++static int g_bo_pool_enabled = 1;
++
++static void
++kk_bo_pool_env_init(void)
++{
++   const char *env = getenv("MADEIRA_KK_BO_POOL");
++   g_bo_pool_enabled = (env && strcmp(env, "0") == 0) ? 0 : 1;
++}
++
++static bool
++kk_bo_pool_enabled(void)
++{
++   pthread_once(&g_bo_pool_once, kk_bo_pool_env_init);
++   return g_bo_pool_enabled != 0;
++}
++
++static void
++kk_bo_slab_destroy(struct kk_device *dev, struct kk_bo_slab *slab)
++{
++   if (slab->heap)
++      kk_device_remove_heap_from_residency_set(dev, slab->heap);
++   if (slab->shared_buf)
++      mtl_release(slab->shared_buf);
++   if (slab->heap)
++      mtl_release(slab->heap);
++   FREE(slab);
++}
++
++void
++kk_bo_pool_init(struct kk_device *dev)
++{
++   simple_mtx_init(&dev->bo_pool.lock, mtx_plain);
++   list_inithead(&dev->bo_pool.cmd_slabs);
++   list_inithead(&dev->bo_pool.tiny_slabs);
++   dev->bo_pool.idle_cmd_slabs = 0u;
++   dev->bo_pool.idle_tiny_slabs = 0u;
++   dev->bo_pool.initialized = true;
++}
++
++void
++kk_bo_pool_finish(struct kk_device *dev)
++{
++   if (!dev->bo_pool.initialized)
++      return;
++
++   list_for_each_entry_safe(struct kk_bo_slab, slab, &dev->bo_pool.cmd_slabs,
++                            link) {
++      list_del(&slab->link);
++      kk_bo_slab_destroy(dev, slab);
++   }
++   list_for_each_entry_safe(struct kk_bo_slab, slab, &dev->bo_pool.tiny_slabs,
++                            link) {
++      list_del(&slab->link);
++      kk_bo_slab_destroy(dev, slab);
++   }
++   dev->bo_pool.idle_cmd_slabs = 0u;
++   dev->bo_pool.idle_tiny_slabs = 0u;
++   dev->bo_pool.initialized = false;
++   simple_mtx_destroy(&dev->bo_pool.lock);
++}
++
++static bool
++kk_bo_slab_take_slot_locked(struct kk_bo_slab *slab, uint32_t *slot_out)
++{
++   for (unsigned w = 0u; w < 4u; w++) {
++      if (slab->free_bits[w] != 0u) {
++         unsigned bit = (unsigned)__builtin_ctzll(slab->free_bits[w]);
++         slab->free_bits[w] &= ~(1ull << bit);
++         slab->live_count++;
++         *slot_out = w * 64u + bit;
++         return true;
++      }
++   }
++   return false;
++}
++
++static VkResult
++kk_bo_slab_alloc_cmd(struct kk_device *dev, struct vk_object_base *log_obj,
++                     struct kk_bo **bo_out)
++{
++   uint64_t check_size = KK_BO_SLAB_SLOT_CMD;
++   uint64_t check_align = 0u;
++   mtl_heap_buffer_size_and_align_with_length(dev->mtl_handle, &check_size,
++                                              &check_align);
++   if (check_size > KK_BO_SLAB_SLOT_CMD || check_align > KK_BO_SLAB_SLOT_CMD)
++      return kk_alloc_bo(dev, log_obj, KK_BO_SLAB_SLOT_CMD, 0u, bo_out);
++
++   struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
++   if (!bo)
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY, "%m");
++
++   struct kk_bo_slab *slab = NULL;
++   uint32_t slot = 0u;
++   simple_mtx_lock(&dev->bo_pool.lock);
++   list_for_each_entry(struct kk_bo_slab, cur, &dev->bo_pool.cmd_slabs, link) {
++      if (kk_bo_slab_take_slot_locked(cur, &slot)) {
++         if (cur->live_count == 1u && dev->bo_pool.idle_cmd_slabs > 0u)
++            dev->bo_pool.idle_cmd_slabs--;
++         slab = cur;
++         break;
++      }
++   }
++   simple_mtx_unlock(&dev->bo_pool.lock);
++
++   if (!slab) {
++      slab = CALLOC_STRUCT(kk_bo_slab);
++      if (!slab) {
++         FREE(bo);
++         return vk_errorf(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY, "%m");
++      }
++      slab->heap =
++         mtl_new_heap(dev->mtl_handle, KK_BO_SLAB_SIZE_CMD,
++                      KK_MTL_RESOURCE_OPTIONS);
++      if (!slab->heap) {
++         FREE(slab);
++         FREE(bo);
++         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
++      }
++      slab->slot_size = KK_BO_SLAB_SLOT_CMD;
++      slab->slot_count = KK_BO_SLAB_CMD_SLOTS;
++      slab->free_bits[0] = ((1ull << KK_BO_SLAB_CMD_SLOTS) - 1ull) & ~1ull;
++      slab->live_count = 1u;
++      slot = 0u;
++      kk_device_add_heap_to_residency_set(dev, slab->heap);
++
++      simple_mtx_lock(&dev->bo_pool.lock);
++      list_add(&slab->link, &dev->bo_pool.cmd_slabs);
++      simple_mtx_unlock(&dev->bo_pool.lock);
++   }
++
++   mtl_buffer *buf = mtl_new_buffer_with_length(
++      slab->heap, KK_BO_SLAB_SLOT_CMD, (uint64_t)slot * KK_BO_SLAB_SLOT_CMD);
++   if (!buf) {
++      struct kk_bo_slab *destroy_slab = NULL;
++      simple_mtx_lock(&dev->bo_pool.lock);
++      slab->free_bits[slot / 64u] |= (1ull << (slot % 64u));
++      slab->live_count--;
++      if (slab->live_count == 0u) {
++         if (dev->bo_pool.idle_cmd_slabs >= KK_BO_SLAB_MAX_IDLE) {
++            list_del(&slab->link);
++            destroy_slab = slab;
++         } else {
++            dev->bo_pool.idle_cmd_slabs++;
++         }
++      }
++      simple_mtx_unlock(&dev->bo_pool.lock);
++      if (destroy_slab)
++         kk_bo_slab_destroy(dev, destroy_slab);
++      FREE(bo);
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
++   }
++
++   bo->mtl_handle = NULL;
++   bo->map = buf;
++   bo->size_B = KK_BO_SLAB_SLOT_CMD;
++   bo->gpu = mtl_buffer_get_gpu_address(buf);
++   bo->cpu = mtl_get_contents(buf);
++   bo->slab = slab;
++   bo->slab_slot = slot;
++   *bo_out = bo;
++   return VK_SUCCESS;
++}
++
++static VkResult
++kk_bo_slab_alloc_tiny(struct kk_device *dev, struct vk_object_base *log_obj,
++                      struct kk_bo **bo_out)
++{
++   struct kk_bo *bo = CALLOC_STRUCT(kk_bo);
++   if (!bo)
++      return vk_errorf(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY, "%m");
++
++   struct kk_bo_slab *slab = NULL;
++   uint32_t slot = 0u;
++   simple_mtx_lock(&dev->bo_pool.lock);
++   list_for_each_entry(struct kk_bo_slab, cur, &dev->bo_pool.tiny_slabs, link) {
++      if (kk_bo_slab_take_slot_locked(cur, &slot)) {
++         if (cur->live_count == 1u && dev->bo_pool.idle_tiny_slabs > 0u)
++            dev->bo_pool.idle_tiny_slabs--;
++         slab = cur;
++         break;
++      }
++   }
++   simple_mtx_unlock(&dev->bo_pool.lock);
++
++   if (!slab) {
++      slab = CALLOC_STRUCT(kk_bo_slab);
++      if (!slab) {
++         FREE(bo);
++         return vk_errorf(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY, "%m");
++      }
++      slab->heap =
++         mtl_new_heap(dev->mtl_handle, KK_BO_SLAB_SIZE_TINY,
++                      KK_MTL_RESOURCE_OPTIONS);
++      if (!slab->heap) {
++         FREE(slab);
++         FREE(bo);
++         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
++      }
++      slab->shared_buf =
++         mtl_new_buffer_with_length(slab->heap, KK_BO_SLAB_SIZE_TINY, 0u);
++      if (!slab->shared_buf) {
++         mtl_release(slab->heap);
++         FREE(slab);
++         FREE(bo);
++         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
++      }
++      slab->gpu_base = mtl_buffer_get_gpu_address(slab->shared_buf);
++      slab->cpu_base = mtl_get_contents(slab->shared_buf);
++      slab->slot_size = KK_BO_SLAB_SLOT_TINY;
++      slab->slot_count = KK_BO_SLAB_TINY_SLOTS;
++      slab->free_bits[0] = ~1ull;
++      slab->free_bits[1] = ~0ull;
++      slab->free_bits[2] = ~0ull;
++      slab->free_bits[3] = ~0ull;
++      slab->live_count = 1u;
++      slot = 0u;
++      kk_device_add_heap_to_residency_set(dev, slab->heap);
++
++      simple_mtx_lock(&dev->bo_pool.lock);
++      list_add(&slab->link, &dev->bo_pool.tiny_slabs);
++      simple_mtx_unlock(&dev->bo_pool.lock);
++   }
++
++   bo->mtl_handle = NULL;
++   bo->map = mtl_retain(slab->shared_buf);
++   bo->size_B = KK_BO_SLAB_SLOT_TINY;
++   bo->gpu = slab->gpu_base + (uint64_t)slot * KK_BO_SLAB_SLOT_TINY;
++   bo->cpu = (uint8_t *)slab->cpu_base + (uint64_t)slot * KK_BO_SLAB_SLOT_TINY;
++   bo->slab = slab;
++   bo->slab_slot = slot;
++   *bo_out = bo;
++   return VK_SUCCESS;
++}
++
++VkResult
++kk_alloc_small_bo(struct kk_device *dev, struct vk_object_base *log_obj,
++                  uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out)
++{
++   if (kk_bo_pool_enabled() && dev->bo_pool.initialized) {
++      if (size_B == KK_BO_SLAB_SLOT_CMD && align_B <= 16384u)
++         return kk_bo_slab_alloc_cmd(dev, log_obj, bo_out);
++      if (size_B > 0u && size_B <= KK_BO_SLAB_SLOT_TINY &&
++          align_B <= KK_BO_SLAB_SLOT_TINY)
++         return kk_bo_slab_alloc_tiny(dev, log_obj, bo_out);
++   }
++
++   return kk_alloc_bo(dev, log_obj, size_B, align_B, bo_out);
++}
++
+ #if DETECT_OS_APPLE
+ #include <TargetConditionals.h>
+ #include <mach/mach_init.h>
+@@ -101,6 +355,33 @@ kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
+       return;
+    }
+ 
++   if (bo->slab != NULL) {
++      struct kk_bo_slab *slab = bo->slab;
++      struct kk_bo_slab *destroy_slab = NULL;
++      if (bo->map)
++         mtl_release(bo->map);
++
++      simple_mtx_lock(&dev->bo_pool.lock);
++      slab->free_bits[bo->slab_slot / 64u] |= (1ull << (bo->slab_slot % 64u));
++      slab->live_count--;
++      if (slab->live_count == 0u) {
++         uint32_t *idle = slab->shared_buf ? &dev->bo_pool.idle_tiny_slabs
++                                           : &dev->bo_pool.idle_cmd_slabs;
++         if (*idle >= KK_BO_SLAB_MAX_IDLE) {
++            list_del(&slab->link);
++            destroy_slab = slab;
++         } else {
++            (*idle)++;
++         }
++      }
++      simple_mtx_unlock(&dev->bo_pool.lock);
++
++      if (destroy_slab)
++         kk_bo_slab_destroy(dev, destroy_slab);
++      FREE(bo);
++      return;
++   }
++
+    /* We may only have a mapped buffer, for example if the memory was imported
+     * from a host pointer */
+    if (bo->mtl_handle)
+@@ -174,7 +455,7 @@ kk_bo_unmap(struct kk_device *dev, struct kk_bo *bo, void *addr, bool reserved)
+ void
+ kk_bo_set_label(struct kk_bo *bo, const char *label)
+ {
+-   if (bo->is_lazy)
++   if (bo->is_lazy || bo->slab)
+       return;
+    if (bo->mtl_handle)
+       mtl_heap_set_label(bo->mtl_handle, label);
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index 2f4c8a9..a6d596f 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -23,6 +23,8 @@ struct kk_bo {
+    uint64_t size_B;
+    uint64_t gpu; // GPU address
+    void *cpu;    // CPU address
++   struct kk_bo_slab *slab;
++   uint32_t slab_slot;
+    bool is_lazy;
+ };
+ 
+@@ -38,6 +40,10 @@ struct kk_ptr {
+ VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+                      uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out);
+ 
++VkResult kk_alloc_small_bo(struct kk_device *dev,
++                           struct vk_object_base *log_obj, uint64_t size_B,
++                           uint64_t align_B, struct kk_bo **bo_out);
++
+ void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo);
+ 
+ VkResult kk_bo_map_placed(struct kk_device *dev, struct kk_bo *bo, void **addr);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index a6c04e5..57cd079 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -26,7 +26,7 @@ kk_cmd_bo_create(struct kk_cmd_pool *pool, struct kk_cmd_bo **bo_out)
+       return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    const VkResult result =
+-      kk_alloc_bo(dev, &pool->vk.base, KK_CMD_BO_SIZE, 0, &bo->bo);
++      kk_alloc_small_bo(dev, &pool->vk.base, KK_CMD_BO_SIZE, 0, &bo->bo);
+    if (result != VK_SUCCESS) {
+       vk_free(&pool->vk.alloc, bo);
+       return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+@@ -76,7 +76,7 @@ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
+ {
+    list_for_each_entry_safe(struct kk_cmd_bo, bo, bos, link) {
+       list_del(&bo->link);
+-      if (pool->num_free_bos > KK_CMD_POOL_BO_MAX) {
++      if (pool->num_free_bos >= KK_CMD_POOL_BO_MAX) {
+          kk_cmd_bo_destroy(pool, bo);
+       } else {
+          list_addtail(&bo->link, &pool->free_bos);
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 44bc6a4..65aaeb5 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -340,6 +340,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (dev->residency_set.handle == NULL)
+       goto fail_compiler;
+ 
++   kk_bo_pool_init(dev);
++
+    if (pCreateInfo->queueCreateInfoCount > 0) {
+       result =
+          kk_queue_init(dev, &dev->queue, &pCreateInfo->pQueueCreateInfos[0], 0);
+@@ -415,6 +417,7 @@ fail_queue:
+       dev->has_queue = false;
+    }
+ fail_vab_memory:
++   kk_bo_pool_finish(dev);
+    mtl_release(dev->residency_set.handle);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+ fail_compiler:
+@@ -461,6 +464,9 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       dev->has_queue = false;
+    }
+ 
++   /* Release any cached small-BO slabs before destroying the residency set. */
++   kk_bo_pool_finish(dev);
++
+    /* Release the residency set last once all BOs are released. */
+    mtl_release(dev->residency_set.handle);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 0c1eca5..360c1fa 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -57,6 +57,35 @@ struct kk_ds_state_cache {
+    struct hash_table *ht;
+ };
+ 
++#define KK_BO_SLAB_SIZE_CMD   (4u * 1024u * 1024u)
++#define KK_BO_SLAB_SLOT_CMD   (128u * 1024u)
++#define KK_BO_SLAB_CMD_SLOTS  32u
++#define KK_BO_SLAB_SIZE_TINY  (64u * 1024u)
++#define KK_BO_SLAB_SLOT_TINY  256u
++#define KK_BO_SLAB_TINY_SLOTS 256u
++#define KK_BO_SLAB_MAX_IDLE   2u
++
++struct kk_bo_slab {
++   struct list_head link;
++   mtl_heap *heap;
++   mtl_buffer *shared_buf; /* Non-NULL for tiny slabs; NULL for cmd slabs */
++   uint64_t gpu_base;
++   void *cpu_base;
++   uint32_t slot_size;
++   uint32_t slot_count;
++   uint32_t live_count;
++   uint64_t free_bits[4];
++};
++
++struct kk_bo_suballoc_pool {
++   simple_mtx_t lock;
++   struct list_head cmd_slabs;
++   struct list_head tiny_slabs;
++   uint32_t idle_cmd_slabs;
++   uint32_t idle_tiny_slabs;
++   bool initialized;
++};
++
+ struct mtl_sampler_packed {
+    enum mtl_sampler_address_mode mode_u;
+    enum mtl_sampler_address_mode mode_v;
+@@ -117,6 +146,7 @@ struct kk_device {
+    /* Track all heaps the user allocated so we can set them all as resident when
+     * recording as required by Metal. */
+    struct kk_residency_set residency_set;
++   struct kk_bo_suballoc_pool bo_pool;
+ 
+    struct kk_precompiled_cache precompiled_cache;
+ 
+@@ -162,6 +192,8 @@ void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+ void kk_device_make_resources_resident(struct kk_device *dev);
+ void kk_ds_state_cache_init(struct kk_device *dev);
+ void kk_ds_state_cache_finish(struct kk_device *dev);
++void kk_bo_pool_init(struct kk_device *dev);
++void kk_bo_pool_finish(struct kk_device *dev);
+ 
+ /* Required to create a sampler */
+ mtl_sampler *kk_sampler_create(struct kk_device *dev,
+diff --git a/src/kosmickrisp/vulkan/kk_event.c b/src/kosmickrisp/vulkan/kk_event.c
+index 3e6db31..88d732b 100644
+--- a/src/kosmickrisp/vulkan/kk_event.c
++++ b/src/kosmickrisp/vulkan/kk_event.c
+@@ -29,9 +29,8 @@ kk_CreateEvent(VkDevice device, const VkEventCreateInfo *pCreateInfo,
+    if (!event)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   /* TODO_KOSMICKRISP Bring back the heap. */
+-   result = kk_alloc_bo(dev, &dev->vk.base, KK_EVENT_MEM_SIZE,
+-                        KK_EVENT_MEM_SIZE, &event->bo);
++   result = kk_alloc_small_bo(dev, &dev->vk.base, KK_EVENT_MEM_SIZE,
++                              KK_EVENT_MEM_SIZE, &event->bo);
+    if (result != VK_SUCCESS) {
+       vk_object_free(&dev->vk, pAllocator, event);
+       return result;

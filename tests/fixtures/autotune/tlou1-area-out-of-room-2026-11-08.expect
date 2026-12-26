@@ -1,0 +1,15 @@
+{
+ "dialogs": [],
+ "end": {},
+ "matched": [
+  "tlou1-area-out-of-room",
+  "lock-orphan-stamped"
+ ],
+ "next": [
+  "env.MADEIRA_BIG_HINT_EXACT = 3"
+ ],
+ "note": "",
+ "outcome": "crashed",
+ "stage": 5,
+ "status": "trying"
+}

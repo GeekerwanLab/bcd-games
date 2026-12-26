@@ -1,0 +1,13 @@
+{
+ "dialogs": [],
+ "end": {},
+ "matched": [
+  "d3d12-heap1",
+  "fex-runtime-fault"
+ ],
+ "next": [],
+ "note": "",
+ "outcome": "exited-early",
+ "stage": 3,
+ "status": "known"
+}

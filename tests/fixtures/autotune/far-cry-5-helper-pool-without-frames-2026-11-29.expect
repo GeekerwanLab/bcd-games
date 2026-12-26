@@ -1,0 +1,13 @@
+{
+ "dialogs": [],
+ "end": {},
+ "matched": [
+  "ubisoft-launcher-wow-window-exhaustion"
+ ],
+ "monoMissing": false,
+ "next": [],
+ "note": "Send Log CXB0WS. Far Cry 5 closed before rendering. Helper processes later exhausted the pool.",
+ "outcome": "ran",
+ "stage": 3,
+ "status": "known"
+}

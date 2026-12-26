@@ -1,0 +1,65 @@
+Subject: [PATCH 38/42] kosmickrisp: avoid subgroup sysvals in vertex shaders
+SPDX-License-Identifier: MIT
+
+Metal rejects thread_index_in_simdgroup in vertex functions. Disable
+subgroupQuadOperationsInAllStages and emit constant 0u/32u for vertex
+subgroup invocation/size and 1u/0u for subgroup count/ID in nir_to_msl.
+
+---
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -720,7 +720,7 @@
+          VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
+          VK_SUBGROUP_FEATURE_ROTATE_BIT |
+          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
+-      .subgroupQuadOperationsInAllStages = true,
++      .subgroupQuadOperationsInAllStages = false,
+       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY,
+       .maxMultiviewViewCount = KK_MAX_MULTIVIEW_VIEW_COUNT,
+       .maxMultiviewInstanceIndex = UINT32_MAX,
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -82,6 +82,14 @@
+
+    unsigned i;
+    BITSET_FOREACH_SET(i, shader->info.system_values_read, SYSTEM_VALUE_MAX) {
++      /* Metal rejects subgroup/simdgroup input attributes in vertex functions. */
++      if (shader->info.stage == MESA_SHADER_VERTEX &&
++          (i == SYSTEM_VALUE_SUBGROUP_SIZE ||
++           i == SYSTEM_VALUE_SUBGROUP_INVOCATION ||
++           i == SYSTEM_VALUE_NUM_SUBGROUPS ||
++           i == SYSTEM_VALUE_SUBGROUP_ID))
++         continue;
++
+       const char *sysval;
+       if (is_frag_with_post_depth_coverage && i == SYSTEM_VALUE_SAMPLE_MASK_IN)
+          sysval = sysval_sample_mask_in_post_depth_coverage;
+@@ -1203,16 +1211,24 @@
+       P(ctx, "));\n");
+       break;
+    case nir_intrinsic_load_subgroup_size:
+-      P(ctx, "gl_SubGroupSize;\n");
++      P(ctx, ctx->shader->info.stage == MESA_SHADER_VERTEX
++                ? "32u;\n"
++                : "gl_SubGroupSize;\n");
+       break;
+    case nir_intrinsic_load_subgroup_invocation:
+-      P(ctx, "gl_SubGroupInvocation;\n");
++      P(ctx, ctx->shader->info.stage == MESA_SHADER_VERTEX
++                ? "0u;\n"
++                : "gl_SubGroupInvocation;\n");
+       break;
+    case nir_intrinsic_load_num_subgroups:
+-      P(ctx, "gl_NumSubGroups;\n");
++      P(ctx, ctx->shader->info.stage == MESA_SHADER_VERTEX
++                ? "1u;\n"
++                : "gl_NumSubGroups;\n");
+       break;
+    case nir_intrinsic_load_subgroup_id:
+-      P(ctx, "gl_SubGroupID;\n");
++      P(ctx, ctx->shader->info.stage == MESA_SHADER_VERTEX
++                ? "0u;\n"
++                : "gl_SubGroupID;\n");
+       break;
+    case nir_intrinsic_load_workgroup_id:
+       P(ctx, "gl_WorkGroupID;\n");

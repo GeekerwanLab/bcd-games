@@ -1,0 +1,773 @@
+Subject: [PATCH 51/52] kosmickrisp: wave 10 hardening for memoryless, barriers, MRR archive, BO slab, and IMP cache
+
+SPDX-License-Identifier: MIT
+
+Fix Wave 10 red-team findings across 0043..0050:
+- KK-01: Switch memoryless attachments to MTL_LOAD_ACTION_DONT_CARE in the
+  saved restart render pass descriptor so forced splits never re-clear mid-pass;
+  warn on suspending/resuming memoryless passes.
+- KK-02: Track memoryless_eligible separately from memoryless in kk_image and
+  only activate MTLStorageModeMemoryless when kk_image_plane_bind confirms
+  LAZILY_ALLOCATED backing memory.
+- KK-03: Check depth_att.resolve_iview, stencil_att.resolve_iview, and
+  VK_IMAGE_CREATE_ALIAS_BIT in kk_barrier_touches_attachment; include
+  VK_ACCESS_2_MEMORY_WRITE_BIT and alias images in
+  kk_barrier_requires_encoder_split.
+- KK-04: Invalidate cmd->enc_cache in kk_cmd_buffer_dirty_all_gfx as a safety
+  net (confirmed no direct bypasses remain in src/kosmickrisp/vulkan/).
+- KK-05: Move detached oldSer/oldComp into _inflight* ivars so the MRR
+  dispatch_async block only captures self and releases them before
+  newArchiveWithURL:.
+- KK-06: Track cmd->uses_alias on alias/mutable write barriers and keep
+  before_queue_stages as MTL_STAGE_ALL in end_encoder.
+- KK-07: Reject multiplanar and VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT (unless a
+  single-format list matches pCreateInfo->format) in kk_image_can_be_memoryless.
+- KK-08: Emit diagnostics when partial renderArea MSAA resolve falls back on a
+  memoryless attachment.
+- KK-09: Reject LAZILY_ALLOCATED combined with export handleTypes or
+  VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT.
+- KK-10: Validate slab->cpu_base and slab->gpu_base in tiny_slabs and memset
+  allocated/reused tiny slots to zero.
+- KK-11/12: Move task_info sampling outside cache->lock (1s throttle) and
+  _stateLock, and remove dead _flushLock.
+- KK-14: Restore @autoreleasepool around [q commit:cmds count:count options:opt].
+- KK-15: Guard nil pointers before object_getClass, check
+  class_respondsToSelector before class_getMethodImplementation, and initialize
+  MADEIRA_KK_IMP_CACHE / MADEIRA_KK_STATE_DEDUP with pthread_once.
+diff --git a/src/kosmickrisp/bridge/mtl_argument_table.m b/src/kosmickrisp/bridge/mtl_argument_table.m
+index cc76220..f734ac3 100644
+--- a/src/kosmickrisp/bridge/mtl_argument_table.m
++++ b/src/kosmickrisp/bridge/mtl_argument_table.m
+@@ -17,30 +17,36 @@
+ 
+ typedef void (*kk_arg_set_addr_imp)(id, SEL, uint64_t, NSUInteger);
+ 
+-static _Atomic(int) g_kk_arg_imp_mode = -1;
++static pthread_once_t g_kk_arg_imp_once = PTHREAD_ONCE_INIT;
++static _Atomic(int) g_kk_arg_imp_mode = 1;
+ static pthread_mutex_t g_kk_arg_imp_lock = PTHREAD_MUTEX_INITIALIZER;
+ static _Atomic(Class) g_kk_arg_cls = NULL;
+ static SEL g_kk_arg_sel_set_addr = NULL;
+ static kk_arg_set_addr_imp g_kk_arg_fn_set_addr = NULL;
+ 
++static void
++kk_arg_imp_cache_env_init(void)
++{
++   const char *env = getenv("MADEIRA_KK_IMP_CACHE");
++   int mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++   atomic_store_explicit(&g_kk_arg_imp_mode, mode, memory_order_relaxed);
++}
++
+ static inline bool
+ kk_arg_imp_cache_enabled(void)
+ {
+-   int mode = atomic_load_explicit(&g_kk_arg_imp_mode, memory_order_relaxed);
+-   if (__builtin_expect(mode < 0, 0)) {
+-      const char *env = getenv("MADEIRA_KK_IMP_CACHE");
+-      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+-      atomic_store_explicit(&g_kk_arg_imp_mode, mode, memory_order_relaxed);
+-   }
+-   return mode != 0;
++   pthread_once(&g_kk_arg_imp_once, kk_arg_imp_cache_env_init);
++   return atomic_load_explicit(&g_kk_arg_imp_mode, memory_order_relaxed) != 0;
+ }
+ 
+ static inline kk_arg_set_addr_imp
+ kk_get_arg_set_addr_imp(id<MTL4ArgumentTable> table)
+ {
+-   if (__builtin_expect(!kk_arg_imp_cache_enabled(), 0))
++   if (__builtin_expect(!table || !kk_arg_imp_cache_enabled(), 0))
+       return NULL;
+    Class cls = object_getClass(table);
++   if (__builtin_expect(!cls, 0))
++      return NULL;
+    Class cached = atomic_load_explicit(&g_kk_arg_cls, memory_order_acquire);
+    if (__builtin_expect(cls == cached, 1))
+       return g_kk_arg_fn_set_addr;
+@@ -48,12 +54,13 @@
+       pthread_mutex_lock(&g_kk_arg_imp_lock);
+       if (atomic_load_explicit(&g_kk_arg_cls, memory_order_relaxed) == NULL) {
+          SEL sel = @selector(setAddress:atIndex:);
+-         IMP imp = class_getMethodImplementation(cls, sel);
+-         if (imp && imp != _objc_msgForward &&
+-             class_respondsToSelector(cls, sel)) {
+-            g_kk_arg_sel_set_addr = sel;
+-            g_kk_arg_fn_set_addr = (kk_arg_set_addr_imp)imp;
+-            atomic_store_explicit(&g_kk_arg_cls, cls, memory_order_release);
++         if (class_respondsToSelector(cls, sel)) {
++            IMP imp = class_getMethodImplementation(cls, sel);
++            if (imp && imp != _objc_msgForward) {
++               g_kk_arg_sel_set_addr = sel;
++               g_kk_arg_fn_set_addr = (kk_arg_set_addr_imp)imp;
++               atomic_store_explicit(&g_kk_arg_cls, cls, memory_order_release);
++            }
+          }
+       }
+       pthread_mutex_unlock(&g_kk_arg_imp_lock);
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index f8a689e..1586612 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -93,10 +93,12 @@
+                          mtl_command_buffer **command_buffers, uint32_t count,
+                          mtl_commit_options *options)
+ {
+-   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+-   id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
+-   MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
+-   [q commit:cmds count:count options:opt];
++   @autoreleasepool {
++      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
++      id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
++      MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
++      [q commit:cmds count:count options:opt];
++   }
+ }
+ 
+ void
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index a430ed4..a93c12a 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -432,11 +432,16 @@ @interface KKMTLArchiveManager : NSObject {
+ 
+    pthread_rwlock_t _captureLock;
+    pthread_mutex_t _stateLock;
+-   pthread_mutex_t _flushLock;
+    pthread_cond_t _flushCond;
+    dispatch_queue_t _flushQueue;
+    BOOL _flushInFlight;
+ 
++   id<MTL4PipelineDataSetSerializer> _inflightSerializer;
++   id<MTL4Compiler> _inflightCompiler;
++   NSUInteger _inflightCount;
++   NSUInteger _inflightChunkIdx;
++   uint64_t _inflightBytesNow;
++
+    NSMutableArray<id<MTL4Archive>> *_archives;
+    NSArray<id<MTL4Archive>> *_snapshot;
+    NSUInteger _lastHitIndex;
+@@ -624,7 +629,6 @@ - (instancetype)initWithDevice:(id<MTLDevice>)device dirPath:(NSString *)dirPath
+    _dirPath = [dirPath copy];
+    pthread_rwlock_init(&_captureLock, NULL);
+    pthread_mutex_init(&_stateLock, NULL);
+-   pthread_mutex_init(&_flushLock, NULL);
+    pthread_cond_init(&_flushCond, NULL);
+    _flushQueue = dispatch_queue_create("com.madeira.kk.archive-flush", DISPATCH_QUEUE_SERIAL);
+ 
+@@ -679,13 +683,16 @@ - (void)dealloc
+    if (_archives.count > 0)
+       __atomic_fetch_sub(&g_archive_chunks, (uint64_t)_archives.count, __ATOMIC_RELAXED);
+    [_snapshot release];
++   [_inflightSerializer release];
++   _inflightSerializer = nil;
++   [_inflightCompiler release];
++   _inflightCompiler = nil;
+    [_archives release];
+    [_dirPath release];
+    [_device release];
+    pthread_rwlock_destroy(&_captureLock);
+    pthread_cond_destroy(&_flushCond);
+    pthread_mutex_destroy(&_stateLock);
+-   pthread_mutex_destroy(&_flushLock);
+    [super dealloc];
+ }
+ 
+@@ -872,11 +879,27 @@ - (void)_writeDetachedSerializer:(id<MTL4PipelineDataSetSerializer>)oldSer
+    }
+ 
+    pthread_mutex_lock(&_stateLock);
+-   _flushInFlight = NO;
++   __atomic_store_n(&_flushInFlight, NO, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&_flushCond);
+    pthread_mutex_unlock(&_stateLock);
+ }
+ 
++- (void)_writeInflightDetached
++{
++   id<MTL4PipelineDataSetSerializer> oldSer = _inflightSerializer;
++   id<MTL4Compiler> oldComp = _inflightCompiler;
++   NSUInteger count = _inflightCount;
++   NSUInteger chunkIdx = _inflightChunkIdx;
++   uint64_t bytesNow = _inflightBytesNow;
++   _inflightSerializer = nil;
++   _inflightCompiler = nil;
++   [self _writeDetachedSerializer:oldSer
++                         compiler:oldComp
++                            count:count
++                         chunkIdx:chunkIdx
++                         bytesNow:bytesNow];
++}
++
+ - (void)flushForce:(BOOL)force
+ {
+    if (!_enabled)
+@@ -885,6 +908,11 @@ - (void)flushForce:(BOOL)force
+    BOOL useAsync = !force && kk_async_archive_is_enabled() && _flushQueue != nil;
+    NSUInteger threshold = force ? 1 : _chunkLimit;
+ 
++   /* Sample task_info outside _stateLock to avoid blocking archive readers. */
++   uint64_t physMB = 0;
++   if (!force && __atomic_load_n(&_flushInFlight, __ATOMIC_ACQUIRE))
++      physMB = kk_phys_footprint_mb();
++
+    pthread_mutex_lock(&_stateLock);
+    if (force) {
+       /* Drain any in-flight async flush first so bytesNow and archives are final. */
+@@ -893,8 +921,7 @@ - (void)flushForce:(BOOL)force
+    } else if (_flushInFlight) {
+       /* Single in-flight backpressure: wait only at 2x chunk limit or > 6500 MB. */
+       BOOL backpressure = !_diskCapReached &&
+-                          (_pendingCount >= _chunkLimit * 2 ||
+-                           kk_phys_footprint_mb() > 6500);
++                          (_pendingCount >= _chunkLimit * 2 || physMB > 6500);
+       if (!backpressure) {
+          pthread_mutex_unlock(&_stateLock);
+          return;
+@@ -924,7 +951,7 @@ - (void)flushForce:(BOOL)force
+       return;
+    }
+    /* Claim the single flush slot before releasing _stateLock. */
+-   _flushInFlight = YES;
++   __atomic_store_n(&_flushInFlight, YES, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&_stateLock);
+ 
+    /* Detach old serializer/compiler under write lock so workers resume immediately. */
+@@ -954,15 +981,19 @@ - (void)flushForce:(BOOL)force
+    pthread_rwlock_unlock(&_captureLock);
+ 
+    if (useAsync && !__atomic_load_n(&g_archive_exiting, __ATOMIC_RELAXED)) {
++      /* Transfer detached ownership to ivars so the MRR block only captures
++       * self; otherwise _Block_copy keeps oldSer/oldComp alive across
++       * newArchiveWithURL: and doubles peak memory. */
++      _inflightSerializer = oldSer;
++      _inflightCompiler = oldComp;
++      _inflightCount = count;
++      _inflightChunkIdx = chunkIdx;
++      _inflightBytesNow = bytesNow;
+       pthread_mutex_lock(&_stateLock);
+       _asyncFlushes++;
+       pthread_mutex_unlock(&_stateLock);
+       dispatch_async(_flushQueue, ^{
+-         [self _writeDetachedSerializer:oldSer
+-                               compiler:oldComp
+-                                  count:count
+-                               chunkIdx:chunkIdx
+-                               bytesNow:bytesNow];
++         [self _writeInflightDetached];
+       });
+    } else {
+       [self _writeDetachedSerializer:oldSer
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index 1730835..c09255c 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -81,7 +81,8 @@ typedef void (*kk_renc_draw_idx_ind_imp)(id, SEL, MTLPrimitiveType,
+    kk_enc_barrier_enc_imp fn_barrier;
+ };
+ 
+-static _Atomic(int) g_kk_enc_imp_mode = -1;
++static pthread_once_t g_kk_enc_imp_once = PTHREAD_ONCE_INIT;
++static _Atomic(int) g_kk_enc_imp_mode = 1;
+ static pthread_mutex_t g_kk_renc_imp_lock = PTHREAD_MUTEX_INITIALIZER;
+ static _Atomic(Class) g_kk_renc_cls = NULL;
+ static struct kk_renc_imps g_kk_renc_imps;
+@@ -90,16 +91,19 @@ typedef void (*kk_renc_draw_idx_ind_imp)(id, SEL, MTLPrimitiveType,
+ static _Atomic(Class) g_kk_cenc_cls = NULL;
+ static struct kk_cenc_imps g_kk_cenc_imps;
+ 
++static void
++kk_enc_imp_cache_env_init(void)
++{
++   const char *env = getenv("MADEIRA_KK_IMP_CACHE");
++   int mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
++   atomic_store_explicit(&g_kk_enc_imp_mode, mode, memory_order_relaxed);
++}
++
+ static inline bool
+ kk_enc_imp_cache_enabled(void)
+ {
+-   int mode = atomic_load_explicit(&g_kk_enc_imp_mode, memory_order_relaxed);
+-   if (__builtin_expect(mode < 0, 0)) {
+-      const char *env = getenv("MADEIRA_KK_IMP_CACHE");
+-      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+-      atomic_store_explicit(&g_kk_enc_imp_mode, mode, memory_order_relaxed);
+-   }
+-   return mode != 0;
++   pthread_once(&g_kk_enc_imp_once, kk_enc_imp_cache_env_init);
++   return atomic_load_explicit(&g_kk_enc_imp_mode, memory_order_relaxed) != 0;
+ }
+ 
+ static inline IMP
+@@ -116,9 +120,11 @@ typedef void (*kk_renc_draw_idx_ind_imp)(id, SEL, MTLPrimitiveType,
+ static inline const struct kk_renc_imps *
+ kk_get_renc_imps(id<MTL4RenderCommandEncoder> enc)
+ {
+-   if (__builtin_expect(!kk_enc_imp_cache_enabled(), 0))
++   if (__builtin_expect(!enc || !kk_enc_imp_cache_enabled(), 0))
+       return NULL;
+    Class cls = object_getClass(enc);
++   if (__builtin_expect(!cls, 0))
++      return NULL;
+    Class cached = atomic_load_explicit(&g_kk_renc_cls, memory_order_acquire);
+    if (__builtin_expect(cls == cached, 1))
+       return &g_kk_renc_imps;
+@@ -175,9 +181,11 @@ typedef void (*kk_renc_draw_idx_ind_imp)(id, SEL, MTLPrimitiveType,
+ static inline const struct kk_cenc_imps *
+ kk_get_cenc_imps(id<MTL4ComputeCommandEncoder> enc)
+ {
+-   if (__builtin_expect(!kk_enc_imp_cache_enabled(), 0))
++   if (__builtin_expect(!enc || !kk_enc_imp_cache_enabled(), 0))
+       return NULL;
+    Class cls = object_getClass(enc);
++   if (__builtin_expect(!cls, 0))
++      return NULL;
+    Class cached = atomic_load_explicit(&g_kk_cenc_cls, memory_order_acquire);
+    if (__builtin_expect(cls == cached, 1))
+       return &g_kk_cenc_imps;
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index d3b6308..e4f1b2d 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -226,6 +226,13 @@ kk_bo_slab_alloc_tiny(struct kk_device *dev, struct vk_object_base *log_obj,
+       }
+       slab->gpu_base = mtl_buffer_get_gpu_address(slab->shared_buf);
+       slab->cpu_base = mtl_get_contents(slab->shared_buf);
++      if (!slab->cpu_base || !slab->gpu_base) {
++         mtl_release(slab->shared_buf);
++         mtl_release(slab->heap);
++         FREE(slab);
++         FREE(bo);
++         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
++      }
+       slab->slot_size = KK_BO_SLAB_SLOT_TINY;
+       slab->slot_count = KK_BO_SLAB_TINY_SLOTS;
+       slab->free_bits[0] = ~1ull;
+@@ -246,6 +253,7 @@ kk_bo_slab_alloc_tiny(struct kk_device *dev, struct vk_object_base *log_obj,
+    bo->size_B = KK_BO_SLAB_SLOT_TINY;
+    bo->gpu = slab->gpu_base + (uint64_t)slot * KK_BO_SLAB_SLOT_TINY;
+    bo->cpu = (uint8_t *)slab->cpu_base + (uint64_t)slot * KK_BO_SLAB_SLOT_TINY;
++   memset(bo->cpu, 0, KK_BO_SLAB_SLOT_TINY);
+    bo->slab = slab;
+    bo->slab_slot = slot;
+    *bo_out = bo;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 9879320..791ec36 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -26,21 +26,25 @@
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
+ 
++#include <pthread.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-static int g_kk_state_dedup_mode = -1;
++static pthread_once_t g_kk_state_dedup_once = PTHREAD_ONCE_INIT;
++static bool g_kk_state_dedup_enabled = true;
++
++static void
++kk_state_dedup_env_init(void)
++{
++   const char *env = getenv("MADEIRA_KK_STATE_DEDUP");
++   g_kk_state_dedup_enabled = !(env && env[0] == '0' && env[1] == '\0');
++}
+ 
+ bool
+ kk_state_dedup_enabled(void)
+ {
+-   int mode = __atomic_load_n(&g_kk_state_dedup_mode, __ATOMIC_RELAXED);
+-   if (__builtin_expect(mode < 0, 0)) {
+-      const char *env = getenv("MADEIRA_KK_STATE_DEDUP");
+-      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+-      __atomic_store_n(&g_kk_state_dedup_mode, mode, __ATOMIC_RELAXED);
+-   }
+-   return mode != 0;
++   pthread_once(&g_kk_state_dedup_once, kk_state_dedup_env_init);
++   return g_kk_state_dedup_enabled;
+ }
+ 
+ static void
+@@ -207,6 +211,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+    memset(&cmd->state, 0, sizeof(cmd->state));
+    cmd->uses_heap = false;
+    cmd->uses_occlusion = false;
++   cmd->uses_alias = false;
+ }
+ 
+ static void
+@@ -357,7 +362,8 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+          static uint32_t warned = 0u;
+          if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
+             fprintf(stderr,
+-                    "[kk-memoryless] warning: forced split on memoryless pass\n");
++                    "[kk-memoryless] warning: forced split on memoryless pass "
++                    "(restart uses DONT_CARE, tile contents cannot be preserved)\n");
+       }
+       kk_apply_attachment_store_ops(cmd, true);
+       cs_end(cmd);
+@@ -383,17 +389,14 @@ static void
+ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder,
+             bool is_render)
+ {
+-   const bool alias = cmd->uses_heap || cmd->uses_occlusion;
++   const bool alias = cmd->uses_heap || cmd->uses_occlusion || cmd->uses_alias;
+    if (!mtl_light_barriers_enabled()) {
+       mtl_barrier_after_stages_opts(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL, true);
+    } else {
+       const enum mtl_stages after_stages =
+          is_render ? (MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT)
+                    : (MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
+-      const enum mtl_stages before_queue_stages =
+-         MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH |
+-         MTL_STAGE_BLIT;
+-      mtl_barrier_after_stages_opts(encoder, after_stages, before_queue_stages,
++      mtl_barrier_after_stages_opts(encoder, after_stages, MTL_STAGE_ALL,
+                                     alias);
+    }
+    mtl_end_encoding(encoder);
+@@ -496,9 +499,17 @@ kk_barrier_touches_attachment(const struct kk_rendering_state *render,
+    if (render->depth_att.iview &&
+        render->depth_att.iview->vk.image == &target->vk)
+       return true;
++   if (render->depth_att.resolve_iview &&
++       render->depth_att.resolve_iview->vk.image == &target->vk)
++      return true;
+    if (render->stencil_att.iview &&
+        render->stencil_att.iview->vk.image == &target->vk)
+       return true;
++   if (render->stencil_att.resolve_iview &&
++       render->stencil_att.resolve_iview->vk.image == &target->vk)
++      return true;
++   if (target->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)
++      return true;
+    return false;
+ }
+ 
+@@ -555,10 +566,13 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
+    }
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+       const VkImageMemoryBarrier2 *imb = &dep->pImageMemoryBarriers[i];
++      VK_FROM_HANDLE(kk_image, target, imb->image);
+       if (!light || has_global ||
+           kk_barrier_touches_attachment(render, imb->image) ||
++          (target && (target->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) ||
+           (imb->srcAccessMask & (VK_ACCESS_2_SHADER_WRITE_BIT |
+-                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))) {
++                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++                                 VK_ACCESS_2_MEMORY_WRITE_BIT))) {
+          src |= imb->srcAccessMask;
+          dst |= imb->dstAccessMask;
+       }
+@@ -667,7 +681,26 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    const bool light = mtl_light_barriers_enabled();
+-   const bool alias = cmd->uses_heap || cmd->uses_occlusion;
++
++   const VkAccessFlags2 write_bits =
++      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
++      VK_ACCESS_2_SHADER_WRITE_BIT |
++      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++      VK_ACCESS_2_TRANSFER_WRITE_BIT |
++      VK_ACCESS_2_MEMORY_WRITE_BIT;
++   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
++      const VkImageMemoryBarrier2 *imb =
++         &pDependencyInfo->pImageMemoryBarriers[i];
++      VK_FROM_HANDLE(kk_image, target, imb->image);
++      if (target && (imb->srcAccessMask & write_bits) &&
++          (target->vk.create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
++                                      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))) {
++         cmd->uses_alias = true;
++         break;
++      }
++   }
++   const bool alias = cmd->uses_heap || cmd->uses_occlusion || cmd->uses_alias;
+ 
+    if (cmd->metal.render) {
+       /* With MADEIRA_KK_LIGHT_BARRIERS enabled, avoid blindly splitting MSAA
+@@ -681,7 +714,8 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+             static uint32_t warned = 0u;
+             if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
+                fprintf(stderr,
+-                       "[kk-memoryless] warning: forced split on memoryless pass\n");
++                       "[kk-memoryless] warning: forced split on memoryless pass "
++                       "(restart uses DONT_CARE, tile contents cannot be preserved)\n");
+          }
+          kk_apply_attachment_store_ops(cmd, true);
+          cs_end(cmd);
+@@ -1137,8 +1171,16 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
+       attachment, rendering_to_whole_framebuffer, aspect);
+ 
+    if (attachment->is_memoryless) {
+-      return renderpass_resolve ? MTL_STORE_ACTION_MULTISAMPLE_RESOLVE
+-                                : MTL_STORE_ACTION_DONT_CARE;
++      if (renderpass_resolve)
++         return MTL_STORE_ACTION_MULTISAMPLE_RESOLVE;
++      if (attachment->resolve_mode != VK_RESOLVE_MODE_NONE) {
++         static uint32_t warned = 0u;
++         if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
++            fprintf(stderr,
++                    "[kk-memoryless] warning: non-renderpass resolve on "
++                    "memoryless attachment cannot store for meta resolve\n");
++      }
++      return MTL_STORE_ACTION_DONT_CARE;
+    }
+ 
+    force_store |=
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index f064d3d..d0b988b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -23,6 +23,8 @@
+ 
+ #include "vk_command_buffer.h"
+ 
++#include <string.h>
++
+ #include <stdio.h>
+ 
+ struct kk_query_pool;
+@@ -324,6 +326,8 @@ struct kk_cmd_buffer {
+    bool uses_heap;
+    /* Does the command buffer use occlusion queries requiring alias visibility? */
+    bool uses_occlusion;
++   /* Does the command buffer touch aliased/mutable images requiring alias visibility? */
++   bool uses_alias;
+    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
+     * enqueueing in the trampolines since they can never be replayed. */
+    bool one_time_submit;
+@@ -380,6 +384,9 @@ kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
+    cmd->state.gfx.dirty = ~0u;
+    cmd->state.gfx.descriptors.root_dirty = true;
+ 
++   /* Invalidate encoder state cache so meta-ops/dirty calls cannot leave stale state. */
++   memset(&cmd->enc_cache, 0, sizeof(cmd->enc_cache));
++
+    /* We just flushed out the heap use. If we want to use it again, we'll need
+     * to queue a free for it again.
+     */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index a3a2270..bd079bc 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -462,28 +462,58 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+     * query reset already zeroed its slots. */
+    mtl_render_pass_descriptor_set_visibility_accumulate(pass_descriptor, true);
+ 
+-   /* Store descriptor in case we need to restart the pass at pipeline barrier,
+-    * but force loads (skipping Memoryless attachments, which cannot Load). */
++   if (render->has_memoryless_att &&
++       (render->flags & (VK_RENDERING_SUSPENDING_BIT |
++                         VK_RENDERING_RESUMING_BIT))) {
++      static uint32_t warned = 0u;
++      if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
++         fprintf(stderr,
++                 "[kk-memoryless] warning: suspending/resuming on memoryless "
++                 "pass cannot preserve tile contents\n");
++   }
++   if (render->has_memoryless_att && !is_whole_framebuffer) {
++      for (uint32_t i = 0; i < render->color_att_count; i++) {
++         if (render->color_att[i].is_memoryless &&
++             render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE) {
++            static uint32_t warned = 0u;
++            if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
++               fprintf(stderr,
++                       "[kk-memoryless] warning: partial renderArea MSAA "
++                       "resolve on memoryless color attachment\n");
++            break;
++         }
++      }
++   }
++
++   /* Store descriptor in case we need to restart the pass at pipeline barrier.
++    * Normal attachments force LOAD; Memoryless attachments cannot LOAD and must
++    * switch to DONT_CARE so a forced split never re-clears mid-pass. */
+    for (uint32_t i = 0; i < render->color_att_count; i++) {
+       const struct kk_image_view *iview = render->color_att[i].iview;
+-      if (!iview || render->color_att[i].is_memoryless)
++      if (!iview)
+          continue;
+       mtl_render_pass_attachment_descriptor *attachment_descriptor =
+          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
+       mtl_render_pass_attachment_descriptor_set_load_action(
+-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
++         attachment_descriptor,
++         render->color_att[i].is_memoryless ? MTL_LOAD_ACTION_DONT_CARE
++                                            : MTL_LOAD_ACTION_LOAD);
+    }
+-   if (render->depth_att.iview && !render->depth_att.is_memoryless) {
++   if (render->depth_att.iview) {
+       mtl_render_pass_attachment_descriptor *attachment_descriptor =
+          mtl_render_pass_descriptor_get_depth_attachment(pass_descriptor);
+       mtl_render_pass_attachment_descriptor_set_load_action(
+-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
++         attachment_descriptor,
++         render->depth_att.is_memoryless ? MTL_LOAD_ACTION_DONT_CARE
++                                         : MTL_LOAD_ACTION_LOAD);
+    }
+-   if (render->stencil_att.iview && !render->stencil_att.is_memoryless) {
++   if (render->stencil_att.iview) {
+       mtl_render_pass_attachment_descriptor *attachment_descriptor =
+          mtl_render_pass_descriptor_get_stencil_attachment(pass_descriptor);
+       mtl_render_pass_attachment_descriptor_set_load_action(
+-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
++         attachment_descriptor,
++         render->stencil_att.is_memoryless ? MTL_LOAD_ACTION_DONT_CARE
++                                           : MTL_LOAD_ACTION_LOAD);
+    }
+    cmd->state.gfx.need_to_start_render_pass = no_framebuffer;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index f46ca3d..d1a14fc 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -184,6 +184,19 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
+       mem->bo->cpu = mtl_get_contents(mem->bo->map);
+    } else if (is_lazy) {
++      const VkExportMemoryAllocateInfo *export_info =
++         vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
++      if (export_info && export_info->handleTypes != 0u) {
++         result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto fail_alloc;
++      }
++      const VkMemoryAllocateFlagsInfo *flags_info =
++         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
++      if (flags_info &&
++          (flags_info->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) {
++         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         goto fail_alloc;
++      }
+       mem->bo = CALLOC_STRUCT(kk_bo);
+       if (!mem->bo) {
+          result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_HOST_MEMORY, "%m");
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 255326f..7cac5ac 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -680,10 +680,19 @@ kk_image_can_be_memoryless(const VkImageCreateInfo *pCreateInfo)
+    if (pformat == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+       return false;
+ 
+-   if ((pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+-       !kk_image_views_keep_layout(pCreateInfo))
++   if (vk_format_get_plane_count(pCreateInfo->format) != 1u)
+       return false;
+ 
++   /* Memoryless textures forbid MTLTextureUsagePixelFormatView, so reject
++    * mutable format unless an explicit single-format list matches the image. */
++   if (pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
++      const VkImageFormatListCreateInfo *format_list =
++         vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
++      if (!format_list || format_list->viewFormatCount != 1u ||
++          format_list->pViewFormats[0] != pCreateInfo->format)
++         return false;
++   }
++
+    return true;
+ }
+ 
+@@ -691,14 +700,15 @@ static VkResult
+ kk_image_init(struct kk_device *dev, struct kk_image *image,
+               const VkImageCreateInfo *pCreateInfo)
+ {
+-   /* Check eligibility against raw pCreateInfo->usage BEFORE MSAA attachments
+-    * get VK_IMAGE_USAGE_SAMPLED_BIT appended below. */
+-   image->memoryless = kk_image_can_be_memoryless(pCreateInfo);
++   /* Record eligibility against raw pCreateInfo->usage BEFORE MSAA attachments
++    * get VK_IMAGE_USAGE_SAMPLED_BIT appended below. Actual memoryless backing is
++    * committed only when vkBindImageMemory binds LAZILY_ALLOCATED memory. */
++   image->memoryless_eligible = kk_image_can_be_memoryless(pCreateInfo);
++   image->memoryless = false;
+ 
+    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+ 
+-   if (!image->memoryless &&
+-       (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++   if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        image->vk.samples > 1) {
+       image->vk.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+@@ -848,7 +858,7 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
+       }
+    }
+ 
+-   if (!image->memoryless) {
++   if (!image->memoryless_eligible) {
+       for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
+          if (pdev->mem_types[i].propertyFlags &
+              VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+@@ -1031,9 +1041,15 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
+                                &plane_align_B);
+    *offset_B = align64(*offset_B, plane_align_B);
+ 
+-   if (!plane->layout.memoryless && mem->bo->is_lazy)
++   if (!image->memoryless_eligible && mem->bo->is_lazy)
+       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
++   if (image->memoryless_eligible && mem->bo->is_lazy) {
++      image->memoryless = true;
++      plane->layout.memoryless = true;
++      plane->layout.usage = MTL_TEXTURE_USAGE_RENDER_TARGET;
++   }
++
+    assert(plane->layout.linear || plane->layout.memoryless ||
+           mem->bo->mtl_handle);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image.h b/src/kosmickrisp/vulkan/kk_image.h
+index 507f136..f4a6f85 100644
+--- a/src/kosmickrisp/vulkan/kk_image.h
++++ b/src/kosmickrisp/vulkan/kk_image.h
+@@ -53,7 +53,9 @@ struct kk_image {
+    /* Forces alpha value to be one when creating views. Needed for WSI */
+    bool wsi_opaque_alpha;
+ 
+-   /* True when backed by MTLStorageModeMemoryless (transient attachment only) */
++   /* True when image creation flags permit lazy memoryless backing */
++   bool memoryless_eligible;
++   /* True once actually bound to LAZILY_ALLOCATED memory (MTLStorageModeMemoryless) */
+    bool memoryless;
+ 
+    uint8_t plane_count;
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 15fcb56..2db3dcf 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -468,7 +468,19 @@ vk_pipeline_cache_maybe_auto_prune(struct vk_pipeline_cache *cache)
+        !cache->has_object_cache || !use_disk_cache(cache))
+       return;
+ 
++   static int64_t last_pressure_sample_ns = 0;
++   static uint64_t cached_pressure_mb = 0;
+    int64_t now_ns = os_time_get_nano();
++   int64_t last_sample = __atomic_load_n(&last_pressure_sample_ns, __ATOMIC_RELAXED);
++   uint64_t phys_sampled = __atomic_load_n(&cached_pressure_mb, __ATOMIC_RELAXED);
++   if (now_ns - last_sample >= 1000000000LL &&
++       __atomic_compare_exchange_n(&last_pressure_sample_ns, &last_sample,
++                                   now_ns, false, __ATOMIC_RELAXED,
++                                   __ATOMIC_RELAXED)) {
++      phys_sampled = kk_pc_phys_footprint_mb();
++      __atomic_store_n(&cached_pressure_mb, phys_sampled, __ATOMIC_RELAXED);
++   }
++
+    struct set *prune_set = NULL;
+    uint64_t phys_before = 0;
+    const char *reason = NULL;
+@@ -482,10 +494,10 @@ vk_pipeline_cache_maybe_auto_prune(struct vk_pipeline_cache *cache)
+                  (now_ns - cache->last_prune_ns) >= KK_AUTO_PRUNE_INTERVAL_NS) {
+          reason = "auto-time";
+       } else if (entries >= 512 &&
+-                 (now_ns - cache->last_prune_ns) > 15LL * 1000000000LL) {
+-         phys_before = kk_pc_phys_footprint_mb();
+-         if (phys_before > 6500)
+-            reason = "auto-pressure";
++                 (now_ns - cache->last_prune_ns) > 15LL * 1000000000LL &&
++                 phys_sampled > 6500) {
++         phys_before = phys_sampled;
++         reason = "auto-pressure";
+       }
+       if (reason != NULL)
+          prune_set = vk_pipeline_cache_swap_prune_locked(cache, now_ns);
