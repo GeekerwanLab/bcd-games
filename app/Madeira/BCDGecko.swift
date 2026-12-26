@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS to throttle and order download progress.
 
 import CryptoKit
 import Foundation
@@ -214,12 +215,14 @@ enum BCDGeckoState: Equatable {
             let base = done
             publish(.downloading(received: base, total: total, arch: package.arch))
             log("[gecko] download \(package.arch) from \(BCDLauncherNet.origin(package.url))")
-            let box = ProgressBox()
-            try await fetch(package, into: folder) { received, _ in
+            let box = BCDGeckoProgressBox()
+            defer { box.finish() }
+            try await fetch(package, into: folder) { [weak self] received, _ in
                 progress(base + received, total)
+                guard box.accept(received) else { return }
                 Task { @MainActor [weak self] in
-                    guard box.accept(received) else { return }
-                    self?.publish(.downloading(received: base + received, total: total, arch: package.arch))
+                    guard let self, self.current?.isCancelled == false, box.shouldPublish(received) else { return }
+                    self.publish(.downloading(received: base + received, total: total, arch: package.arch))
                 }
             }
             done += package.bytes
@@ -279,8 +282,8 @@ enum BCDGeckoState: Equatable {
     }
 }
 
-/// Lets the page follow a download without a state change for every 64 KB: at most about 200 a file.
-private final class ProgressBox: @unchecked Sendable {
+/// One per package. Filter on the download queue before scheduling work for the page.
+final class BCDGeckoProgressBox: @unchecked Sendable {
     private let lock = NSLock()
     private var last: Int64 = -1
     func accept(_ received: Int64) -> Bool {
@@ -289,4 +292,13 @@ private final class ProgressBox: @unchecked Sendable {
         last = received
         return true
     }
+
+    // Tasks can arrive out of order or after this package has finished, even during a retry.
+    @MainActor private var published: Int64? = -1
+    @MainActor func shouldPublish(_ received: Int64) -> Bool {
+        guard let published, received > published else { return false }
+        self.published = received
+        return true
+    }
+    @MainActor func finish() { published = nil }
 }
