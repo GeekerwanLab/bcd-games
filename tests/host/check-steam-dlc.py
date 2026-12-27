@@ -4,6 +4,7 @@
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Portions copyright 2026 Bogdan Seniuc: code taken from https://github.com/thebcd69/bcd-games (pull request #55 by bogsen)
 # under GPL-3.0-only and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+# Modified 2026-12-27 for GLaDiOS. Check platform selection, controller layers and the integrated Mac dependencies.
 """Steam DLC for the games BCD downloads (app/Madeira/BCDSteamDLC/, BCDGameDLC.swift; docs/STEAM_LIBRARY.md, "DLC").
 
 Never contacts Steam. Part A reads the sources; Part B compiles the DLC rules with the production SteamAppInfo,
@@ -14,7 +15,7 @@ them on synthetic fixtures:
     low-violence copies, a depot another app owns, a DLC with no manifest) against license packages (binary VDF
     `appids` lists): owned with files, owned without files, not owned;
   - depot selection: with no DLC chosen the list is exactly today's (same depots, same order); with DLC the
-    depots they add, nothing else; the 32-bit fallback is followed;
+    depots they add, nothing else; the Windows and Mac choices stay separate; the 32-bit fallback is followed;
   - the job: a first install, an update, a DLC taken away, an installed DLC the account lost or the game dropped;
   - the install record: the DLC depots in InstalledDepots with manifest, size and `dlcappid`; with no DLC the
     record is today's byte for byte; the record read back; rewritten without a removed DLC;
@@ -27,6 +28,7 @@ Run with python3; --require-swift fails when xcrun swiftc is missing (the macOS 
 """
 import argparse
 import os
+import plistlib
 import re
 import shutil
 import struct
@@ -37,7 +39,9 @@ from pathlib import Path
 
 R = Path(__file__).resolve().parents[2]
 APP = R / "app/Madeira"
+DECK = R / "app/GLaDiOS"
 DLC = APP / "BCDSteamDLC"
+NOTICE = "// Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below."
 HEADER = ["// SPDX-License-Identifier: GPL-3.0-only",
           "// Copyright 2026 thebcd69 (BCD)",
           "// BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md."]
@@ -63,15 +67,48 @@ def code(text):
     return "\n".join(re.sub(r'"(?:[^"\\]|\\.)*"', '""', line.split("//")[0]) for line in text.split("\n"))
 
 
+def block(text, declaration):
+    """One multiline Swift declaration or closure, through the brace at its own indentation."""
+    matches = list(re.finditer(r"^([ \t]*)" + re.escape(declaration) + r".*?^\1}[ \t]*$", text, re.M | re.S))
+    return matches[0].group() if len(matches) == 1 else ""
+
+
+def ordered(text, *steps):
+    """Follow the actual calls in a block, ignoring comments and multiline examples."""
+    text = re.sub(r'//[^\n]*|/\*.*?\*/|""".*?"""|("(?:[^"\\\n]|\\.)*")', lambda m: m[1] or "", text, flags=re.S)
+    for step in steps:
+        _, found, text = text.partition(step)
+        if not found:
+            return False
+    return True
+
+
+def xml_sources(project):
+    """The prepared project is an XML plist without the source project's PBX comments."""
+    objects = plistlib.loads(project.encode())["objects"]
+    target, = [v for v in objects.values() if v["isa"] == "PBXNativeTarget" and v["name"] == "Madeira"]
+    group, = [v for v in objects.values() if v["isa"] == "PBXGroup" and v.get("path") == "Madeira"]
+    phase, = [objects[k] for k in target["buildPhases"] if objects[k]["isa"] == "PBXSourcesBuildPhase"]
+    paths = []
+    for build in phase["files"]:
+        ref = objects[build].get("fileRef")
+        if (objects[build]["isa"] == "PBXBuildFile" and group["children"].count(ref) == 1
+                and objects[ref]["isa"] == "PBXFileReference" and objects[ref]["sourceTree"] == "<group>"):
+            paths.append(objects[ref]["path"])
+    return paths
+
+
 # ------------------------------------------------------------------------------ Part A: the sources
 new_files = [DLC / "BCDSteamDLC.swift", DLC / "BCDSteamDLCDownload.swift", DLC / "BCDSteamDLCService.swift",
              DLC / "BCDGamePageLiveDLC.swift", APP / "BCDGameDLC.swift", APP / "BCDGameDLCChooser.swift"]
 project = read(R / "app/Madeira.xcodeproj/project.pbxproj")
+sources_xml = xml_sources(project) if project.startswith("<?xml") else None
 for f in new_files:
-    lines = read(f).split("\n")[:3]
-    check(f"{f.name}: BCD's licence header, exactly", lines == HEADER)
+    expected = HEADER if f.name in ("BCDGamePageLiveDLC.swift", "BCDGameDLCChooser.swift") else [NOTICE] + HEADER
+    check(f"{f.name}: BCD's licence header, exactly", read(f).splitlines()[:len(expected)] == expected)
     rel = f.relative_to(APP).as_posix()
     check(f"{f.name}: built by the Xcode project (build file, reference and group entry)",
+          sources_xml.count(rel) == 1 if sources_xml is not None else
           project.count(f"/* {rel} in Sources */") == 2 and project.count(f"/* {f.name} */") >= 3, rel)
     literals = re.findall(r'"((?:[^"\\]|\\.)*)"', read(f))
     check(f"{f.name}: no \"Madeira\" in a string it shows or logs (the env key MADEIRA_STEAM_DLC is the one name that stays)",
@@ -87,10 +124,12 @@ for f in ["SwiftSteam/Library/SteamAppInfo.swift", "SwiftSteam/Library/SteamLibr
           "SwiftSteam/Content/DepotDownloader.swift", "SteamOwnedLibrary.swift"]:
     head = read(APP / f).split("import ", 1)[0]
     check(f"{f}: marked as modified by BCD, with the date (GPL-3.0 section 5)", "Modified by BCD (thebcd69), 2026-10-22" in head)
-    lines = head.split("\n")
-    check(f"{f}: the original licence lines are untouched",
-          lines[0] == "// SPDX-License-Identifier: GPL-3.0-or-later" and lines[1].startswith("// Copyright 2026 ")
-          and lines[2] == "// Madeira Converter Exception: see LICENSE-EXCEPTION.md")
+    expected = [NOTICE]
+    if f == "SteamOwnedLibrary.swift":
+        expected.append("// Modified 2026-12-27 for GLaDiOS: report whether a Windows resume passed the normal Steam install checks.")
+    expected += ["// SPDX-License-Identifier: GPL-3.0-or-later", "// Copyright 2026 Jfishin, 125hz",
+                 "// Madeira Converter Exception: see LICENSE-EXCEPTION.md"]
+    check(f"{f}: the original licence lines are untouched", head.splitlines()[:len(expected)] == expected)
 
 rules, download, service, live, page_rules = (read(DLC / "BCDSteamDLC.swift"), read(DLC / "BCDSteamDLCDownload.swift"),
                                               read(DLC / "BCDSteamDLCService.swift"), read(DLC / "BCDGamePageLiveDLC.swift"),
@@ -104,11 +143,19 @@ page_live = read(APP / "BCDGamePageLive.swift")
 # Keyed: a game nothing was chosen for, with no DLC installed, downloads as before.
 check("env.MADEIRA_STEAM_DLC = 0 turns it off (on by default)", 'SteamSignIn.flag("MADEIRA_STEAM_DLC", default: true)' in service)
 check("the downloader's default request is none; install() is the same call without it",
-      "dlc: SteamDLCRequest = .none," in dd and "app.installDepots(including: dlc.selected)" in dd)
+      ordered(block(dd, "func install(_ app: SteamAppInfo,"), "dlc: SteamDLCRequest = .none,", "macChannel: DeckMacChannel? = nil,",
+              'let os = macChannel == nil ? "windows" : "macos"', "let combined = app.addingDLCDepots(dlc.extraDepots)",
+              "let app = macChannel == nil ? combined : combined.deckMacWithDLC",
+              "let depots = app.installDepots(including: dlc.selected, os: os, language: macChannel == nil ? nil : app.deckMacProduct.depotLanguage)"))
 check("no DLC is looked up for a game nothing was chosen for and no DLC is installed in",
       "if wanted == nil, installed.isEmpty { return .none }" in service and "if wanted == nil, installed.isEmpty { return .none }" in rules)
+run = block(owned, "private func run(_ appID: Int)")
 check("SteamOwnedLibrary asks the service for the request in run() and passes it to the downloader",
-      "let dlcRequest = await dlc.request(for: info, steamApps: steamApps)" in owned and "dlc: dlcRequest)" in owned)
+      ordered(run, "let macChannel = try DeckMacInstall.choose(info, steamApps: steamApps)",
+              "let product = macChannel == nil ? info : info.deckMacWithDLC",
+              'let dlcRequest = await dlc.request(for: product, steamApps: steamApps, os: macChannel == nil ? "windows" : "macos")',
+              "folder = try await downloader.install(info, steamApps: steamApps,")
+      and ordered(block(run, "folder = try await downloader.install("), "dlc: dlcRequest, macChannel: macChannel,"))
 check("the base install excludes DLC without a choice and supplied Steamworks redistributables",
       "d.supports(os: os) && d.dlcAppID == nil && !d.isProvidedRedistributable &&" in read(APP / "SwiftSteam/Library/SteamAppInfo.swift"))
 
@@ -190,9 +237,23 @@ check("a controller walks every row and every button, and the list follows the r
       all(i in chooser for i in ['layer + "row.\\(id)"', '"game.dlc.all"', '"game.dlc.none"', '"game.dlc.cancel"', '"game.dlc.install"', "scroller.scrollTo(id, anchor: .center)"])
       and chooser.count(".bcdFocusable(") >= 4 and "BCDDLCChooserFocusScroll" in chooser)
 check("the page opens the chooser's controller layer, starts on its first row, and its hints are A, X, Y, B",
-      "static let dlcLayer = BCDDLCChooserView.layer" in page and "focus.openLayer(Self.dlcLayer)" in page
-      and 'BCDHint(button: .x, title: "All")' in page and 'BCDHint(button: .y, title: "None")' in page and 'BCDHint(button: .a, title: "Switch")' in page
-      and "!id.hasPrefix(Self.dlcLayer)" in page)
+      ordered(chooser, 'static let layer = "game.dlc."') and ordered(page, "static let dlcLayer = BCDDLCChooserView.layer")
+      and ordered(block(page, ".onChange(of: model.chooser != nil)"), "if open {", "focus.openLayer(Self.dlcLayer)",
+                  'focus.focused = model.chooser?.rows.first.map { BCDDLCChooserView.rowID($0.id) } ?? "game.dlc.install"',
+                  "} else {", "focus.closeLayer(Self.dlcLayer)")
+      and ordered(block(block(page, "private func installButtons()"), "if model.chooser != nil {"),
+                  'focus.setHandlers([(BCDHint(button: .a, title: "Switch"), {})',
+                  '(BCDHint(button: .x, title: "All"), { model.chooserSelectAll() })',
+                  '(BCDHint(button: .y, title: "None"), { model.chooserSelectNone() })',
+                  '(BCDHint(button: .b, title: "Back"), { model.chooserBack() })', "return"))
+# The page now scrolls in DeckDetails. Both its scroll handler and its navigator must yield to the DLC layer.
+details = read(DECK / "App/Views/DeckDetails.swift")
+check("the underlying game page cannot scroll or steer the chooser's focus",
+      ordered(page, "DeckDetails(game:game,model:model,")
+      and ordered(read(APP / "BCDFocus.swift"), "func ownsLayer(_ prefix: String) -> Bool { layers.last?.prefix == prefix }")
+      and ordered(block(details, ".onChange(of:focus.focused)"),
+                  'guard focus.controllerActive,focus.ownsLayer("game."),let id,id.hasPrefix("game.") else { return }', "reader.scrollTo(")
+      and ordered(block(details, "private func move("), 'guard focus.ownsLayer("game."),let current=focus.focused else {return false}'))
 for bad in ["ProgressView(", "repeatForever", "TimelineView", "Timer.", "AsyncImage", ".blur(", "Material", "UIScreen"]:
     check(f"BCDGameDLCChooser.swift: no {bad} (cool running)", bad not in code(chooser))
 long = [d for d in re.findall(r"duration: ([0-9.]+)", chooser) if float(d) > 0.25]
@@ -204,7 +265,9 @@ check("the service stores exactly the chosen set and logs it with counts and byt
 check("the live backend takes the page's list of App IDs (and all / none) and hands the set to the service",
       "BCDGameDLC.chosenSet(value)" in live and "service.chooseForNewInstall(id, selected: chosen)" in live)
 check("a stored subset is what the download takes: the request is built from the stored set and nothing else",
-      "wanted: wanted," in service and "let wish = wanted ?? Set(installed.keys)" in rules)
+      ordered(block(service, "func request(for info: SteamAppInfo,"), "let wanted = choices.wanted(appID)",
+              "return SteamDLC.request(app: info, wanted: wanted, installed: installed, ownedApps: owned, removalOnly: only, ownDepots: own, os: os)")
+      and "let wish = wanted ?? Set(installed.keys)" in rules)
 
 # CI and the other checks that compile the page rules.
 ci = read(R / ".github/workflows/build-ipa.yml")
@@ -293,6 +356,15 @@ FIXTURES.update({
 BINARIES = {"pkg-a.bin": package([1000, 2001, 2002, 2003, 2005], [1001, 2011]), "pkg-b.bin": package([2006, 2007], [2081]),
             "pkg-x.bin": package([4000, 4101, 4102, 4103, 4104], [4001])}
 
+def members(text, owner, *declarations):
+    """Keep the real Mac metadata and install-record code, excluding the live downloader and its session."""
+    scope = block(text, owner)
+    parts = [block(scope, name) for name in declarations]
+    if not all(parts):
+        raise ValueError(f"Missing or ambiguous Swift declaration in {owner}: {declarations[parts.index('')]}")
+    return scope.splitlines()[0] + "\n" + "\n".join(parts) + "\n}\n"
+
+
 if not shutil.which("xcrun"):
     check("xcrun swiftc is here for the Swift parts", not args.require_swift)
 else:
@@ -306,14 +378,25 @@ else:
         for name, data in BINARIES.items():
             (t / "fixtures" / name).write_bytes(data)
         (t / "VDF.swift").write_text(vdf_parser)
+        integration = DECK / "App/Integration"
+        catalog = read(integration / "DeckMacCatalog.swift")
+        storage = read(integration / "DeckMacStorage.swift")
+        (t / "Mac.swift").write_text(
+            "import Foundation\n"
+            + members(catalog, "extension SteamAppInfo {", "private var deckMacBase:", "var deckMacProduct:", "var deckMacWithDLC:")
+            + members(catalog, "enum DeckMacInstall {", "static func installedBuild(")
+            + members(storage, "enum DeckMacStorage {", "static var invalid:", "static func existing(", "static func allocated("))
         # SteamAppInfo.swift's SteamLanguage (the game language, English unless chosen) logs and reads bcd.cfg.
         (t / "stubs.swift").write_text("import Foundation\nenum SteamLog { static func event(_ m: String) {}; static func trace(_ m: @autoclosure () -> String) {} }\n"
                                        "enum MadeiraConfig { static func get(_ key: String) -> String? { nil }\n"
                                        "    @discardableResult static func set(_ key: String, _ value: String?) -> Bool { true } }\n")
         sources = [t / "VDF.swift", t / "stubs.swift", APP / "SwiftSteam/Library/SteamAppInfo.swift", APP / "SteamKeyValues.swift", APP / "SteamInstall.swift", APP / "ExternalStorage.swift",
                    APP / "SwiftSteam/Install/AppManifestWriter.swift", DLC / "BCDSteamDLC.swift"]
+        sources.append(t / "Mac.swift")
+        sources.extend(DECK / "Core" / (name + ".swift") for name in ("DeckMacGame", "DeckMacBundle", "DeckMacJIT", "DeckMacPacks"))
         shutil.copy(R / "tests/host/steam_dlc_checks.swift", t / "main.swift")
-        r = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-o", str(t / "rules"), str(t / "main.swift")] + [str(s) for s in sources],
+        r = subprocess.run(["xcrun", "swiftc", "-j", "1", "-num-threads", "1", "-swift-version", "5",
+                            "-o", str(t / "rules"), str(t / "main.swift")] + [str(s) for s in sources],
                            capture_output=True, text=True)
         check("the DLC rules compile on their own with the production app info, record writer and VDF parser", r.returncode == 0,
               (r.stderr or r.stdout)[-3000:])
