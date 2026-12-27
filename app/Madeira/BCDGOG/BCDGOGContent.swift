@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: resolve GOG game, support and dependency overlays and count retained files on update and repair.
 
 import Foundation
 
@@ -61,6 +62,15 @@ struct BCDGOGPlanInfo: Codable, Equatable {
     var dlc: [String]? = nil
     var removed: [String]? = nil
     var installBytes: Int64? = nil
+    /// The queue writes plan.json after the store writes this record. A pause can leave the previous plan on disk.
+    var plannedIdentity: String? = nil
+
+    func matches(_ plan: BCDContentPlan) -> Bool {
+        guard productID == plan.key.id, buildID == plan.version else { return false }
+        // Older installs have complete plans. Rebuild older updates and repairs once for file precedence and size.
+        guard let plannedIdentity else { return (kind ?? .install) == .install }
+        return plannedIdentity == plan.identity
+    }
 }
 
 enum BCDGOGContent {
@@ -258,6 +268,123 @@ enum BCDGOGContent {
 
     private static let knownFileKeys: Set<String> = ["path", "type", "chunks", "md5", "sha256", "flags", "sfcRef"]
 
+    // The builder keeps the first file slot but the last contents at a folded path. For an
+    // update or repair we must resolve that choice before testing the installed copy.
+    private final class Overlay {
+        var paths = BCDPathFolding()
+        var latest = [String: Int]()
+        var files = [DepotFile?]()
+        var depots: [(files: Range<Int>, container: [BCDContentChunk])] = []
+
+        // Without an installed manifest the comparison only uses digest and chunks.
+        let needsIdentity: Bool
+
+        init(needsIdentity: Bool) { self.needsIdentity = needsIdentity }
+
+        // Reuse only identical, previously checked parents. Non-ASCII paths need
+        // the original character boundaries and UTF-8 length checks.
+        private var parents = [String: [String]]()
+
+        func path(_ raw: String) throws -> String {
+            let bytes = raw.utf8
+            guard bytes.count <= BCDContentPaths.maxPath, bytes.allSatisfy({ $0 < 128 }),
+                  let split = bytes.lastIndex(where: { $0 == UInt8(ascii: "/") || $0 == UInt8(ascii: "\\") }) else {
+                return try paths.file(BCDContentPaths.components(raw))
+            }
+            let parent = String(raw[..<split])
+            if let known = parents[parent] {
+                let leaf = String(raw[bytes.index(after: split)...])
+                try BCDContentPaths.check(component: leaf)
+                return try paths.file(known + [leaf])
+            }
+            let parts = try BCDContentPaths.components(raw)
+            if parents.count < 256 { parents[parent] = Array(parts.dropLast()) }
+            return try paths.file(parts)
+        }
+
+        func collect(_ file: DepotFile, result: inout DepotResult) throws {
+            guard file.facts.size <= 1 << 40 else { throw BCDContentError.badPlan("file size") }
+            let key = BCDContentPaths.fold(file.facts.path)
+            if let earlier = latest.updateValue(files.count, forKey: key) {
+                files[earlier] = nil   // release the replaced file's chunks immediately
+            } else {
+                result.seen.append(key)
+            }
+            files.append(file)
+        }
+
+        func apply(to builder: inout BCDContentPlanBuilder, isCurrent: (BCDGOGFileFacts) -> Bool,
+                   currentFiles: CurrentFiles, result: inout DepotResult) throws {
+            parents.removeAll()
+            // All depots have been checked for file/directory clashes.
+            paths = BCDPathFolding()
+            for key in result.seen {
+                try Task.checkCancellation()
+                guard let i = latest[key], var file = files[i] else { throw BCDContentError.badPlan("missing file") }
+                let matches = isCurrent(file.facts)
+                try Task.checkCancellation()
+                if matches {
+                    currentFiles.record(key, size: file.facts.size)
+                    result.current += 1
+                    result.currentBytes += file.facts.size
+                    files[i] = nil
+                } else {
+                    file.index = try builder.addFile(file.facts.path, size: file.facts.size, digest: file.facts.digest)
+                    files[i] = file
+                    result.files += 1
+                }
+            }
+            // Register chunks in manifest order, including each depot's container before its files.
+            for depot in depots {
+                let container = try addContainer(depot.container, to: &builder)
+                for i in depot.files {
+                    try Task.checkCancellation()
+                    guard let file = files[i] else { continue }
+                    try file.addParts(to: &builder, container: container, result: &result)
+                    files[i] = nil
+                }
+            }
+        }
+    }
+
+    private typealias Container = [(index: Int, start: Int64)]
+
+    private static func addContainer(_ chunks: [BCDContentChunk], to builder: inout BCDContentPlanBuilder) throws -> Container {
+        var start: Int64 = 0
+        return try chunks.map { chunk in
+            defer { start += chunk.size }
+            return (try builder.addChunk(chunk), start)
+        }
+    }
+
+    private struct DepotFile {
+        let facts: BCDGOGFileFacts
+        let offset: Int64?
+        var index: Int?
+
+        func addParts(to builder: inout BCDContentPlanBuilder, container: Container, result: inout DepotResult) throws {
+            guard let index else { throw BCDContentError.badPlan("missing file index") }
+            if let offset {
+                // Each part is the intersection of a container chunk with the file's byte range.
+                let limit = offset + facts.size
+                for (i, (chunk, start)) in container.enumerated() {
+                    let end = i + 1 < container.count ? container[i + 1].start : limit
+                    let from = max(offset, start), to = min(limit, end)
+                    if from < to {
+                        try builder.addPart(chunk: chunk, chunkOffset: from - start, length: to - from, file: index, fileOffset: from - offset)
+                    }
+                }
+                result.containerFiles += 1
+                return
+            }
+            var at: Int64 = 0
+            for chunk in facts.chunks {
+                try builder.addPart(chunk: builder.addChunk(chunk), chunkOffset: 0, length: chunk.size, file: index, fileOffset: at)
+                at += chunk.size
+            }
+        }
+    }
+
     /// One depot manifest into the plan. Files flagged `support` (GOG's own setup and its helpers)
     /// are left out until BCD runs them (M2). Links are macOS-only and skipped. With `containers`,
     /// small files GOG also packs into the depot's small-files container are cut from it (one
@@ -268,6 +395,11 @@ enum BCDGOGContent {
     /// game has it right already.
     static func add(depot object: [String: Any], product: String, to builder: inout BCDContentPlanBuilder,
                     containers: Bool, isCurrent: ((BCDGOGFileFacts) -> Bool)? = nil) throws -> DepotResult {
+        try add(depot: object, product: product, to: &builder, containers: containers, isCurrent: isCurrent, overlay: nil)
+    }
+
+    private static func add(depot object: [String: Any], product: String, to builder: inout BCDContentPlanBuilder,
+                            containers: Bool, isCurrent: ((BCDGOGFileFacts) -> Bool)?, overlay: Overlay?) throws -> DepotResult {
         guard let depot = object["depot"] as? [String: Any], let items = depot["items"] as? [[String: Any]] else {
             throw BCDGOGError.badReply("depot-manifest")
         }
@@ -284,30 +416,37 @@ enum BCDGOGContent {
 
         // The small-files container: usable when every reference lies inside it and matches its
         // file. A file listed without chunks of its own can only come from it.
-        var container: [(index: Int, start: Int64)] = []
-        var containerSize: Int64 = 0
+        var containerChunks: [BCDContentChunk] = []
+        var usableContainer = false
         if let sfc = depot["smallFilesContainer"] as? [String: Any], let chunks = sfc["chunks"] as? [[String: Any]], !chunks.isEmpty {
-            for c in chunks {
-                let made = try chunk(c)
-                container.append((try builder.addChunk(made), containerSize))
-                containerSize += made.size
-            }
+            containerChunks = try chunks.map(chunk)
+            let containerSize = containerChunks.reduce(Int64(0)) { $0 + $1.size }
+            usableContainer = true
             for item in items {
+                try Task.checkCancellation()
                 guard let ref = item["sfcRef"] as? [String: Any] else { continue }
                 let own = item["chunks"] as? [[String: Any]] ?? []
                 let size = own.reduce(Int64(0)) { $0 + (number($1["size"]) ?? -1) }
                 guard let offset = number(ref["offset"]), let length = number(ref["size"]), offset >= 0, length >= 0,
-                      own.isEmpty || length == size, offset + length <= containerSize else { container = []; break }
+                      own.isEmpty || length == size, offset + length <= containerSize else { usableContainer = false; break }
             }
         }
 
+        let needsIdentity = overlay?.needsIdentity ?? (isCurrent != nil)
+        let start = overlay?.files.count ?? 0
+        if let overlay, start == 0, !items.isEmpty {
+            try Task.checkCancellation()
+            overlay.files.reserveCapacity(items.count)
+        }
+        let container = overlay == nil ? try addContainer(containerChunks, to: &builder) : []
         var result = DepotResult()
         for item in items {
+            try Task.checkCancellation()
             let type = item["type"] as? String ?? ""
             guard let listed = item["path"] as? String else { throw BCDGOGError.badReply("item") }
             switch type {
             case "DepotDirectory":
-                try builder.addDirectory(listed)
+                try builder.addDirectory(overlay?.paths.directory(BCDContentPaths.components(listed)) ?? listed)
                 continue
             case "DepotLink":
                 result.links += 1
@@ -334,52 +473,46 @@ enum BCDGOGContent {
                 }
                 continue
             }
-            let path = listed
             guard Set(item.keys).isSubset(of: knownFileKeys) || !(item["chunks"] as? [[String: Any]] ?? []).isEmpty else {
                 throw BCDGOGError.unknownFileSource
             }
             let chunks = try (item["chunks"] as? [[String: Any]] ?? []).map(chunk)
             let ref = item["sfcRef"] as? [String: Any]
-            let sliced = !container.isEmpty && ref != nil && (containers || chunks.isEmpty)
+            let sliced = usableContainer && ref != nil && (containers || chunks.isEmpty)
             if chunks.isEmpty, ref != nil, !sliced {
                 throw BCDGOGError.unknownFileSource   // its bytes are only in a container BCD can't use
             }
             let size = sliced ? (number(ref?["size"]) ?? 0) : chunks.reduce(Int64(0)) { $0 + $1.size }
             let digest = (item["md5"] as? String).flatMap { BCDDigest(.md5, $0) }
                 ?? (item["sha256"] as? String).flatMap { BCDDigest(.sha256, $0) }
+            let path: String
+            if let overlay {
+                path = try overlay.path(listed)
+            } else {
+                path = isCurrent == nil ? listed : listed.replacingOccurrences(of: "\\", with: "/")
+            }
+            // For a slice, check the file digest on disk but retain the item's own identity across builds.
+            let facts = BCDGOGFileFacts(path: path, size: size, digest: digest, chunks: sliced ? [] : chunks,
+                                        identity: needsIdentity ? BCDGOGUpdate.identity(ofItem: item) : nil)
+            var file = DepotFile(facts: facts, offset: sliced ? number(ref?["offset"]) : nil)
+            if let overlay {
+                try overlay.collect(file, result: &result)
+                continue
+            }
             if let isCurrent {
-                let slash = path.replacingOccurrences(of: "\\", with: "/")
-                result.seen.append(BCDContentPaths.fold(slash))
+                result.seen.append(BCDContentPaths.fold(path))
                 result.installBytes += size
-                let facts = BCDGOGFileFacts(path: slash, size: size, digest: digest, chunks: sliced ? [] : chunks, identity: BCDGOGUpdate.identity(ofItem: item))
                 if isCurrent(facts) {
                     result.current += 1
                     result.currentBytes += size
                     continue
                 }
             }
-            let file = try builder.addFile(path, size: size, digest: digest)
+            file.index = try builder.addFile(path, size: size, digest: digest)
             result.files += 1
-            if sliced {
-                // The file's bytes are [offset, offset + size) of the container: a slice of each
-                // container chunk that range crosses.
-                let offset = number(ref?["offset"]) ?? 0
-                for (index, (chunkIndex, start)) in container.enumerated() {
-                    let end = index + 1 < container.count ? container[index + 1].start : containerSize
-                    let from = max(offset, start), to = min(offset + size, end)
-                    if from < to {
-                        try builder.addPart(chunk: chunkIndex, chunkOffset: from - start, length: to - from, file: file, fileOffset: from - offset)
-                    }
-                }
-                result.containerFiles += 1
-                continue
-            }
-            var offset: Int64 = 0
-            for c in chunks {
-                try builder.addPart(chunk: builder.addChunk(c), chunkOffset: 0, length: c.size, file: file, fileOffset: offset)
-                offset += c.size
-            }
+            try file.addParts(to: &builder, container: container, result: &result)
         }
+        if let overlay { overlay.depots.append((start..<overlay.files.count, containerChunks)) }
         return result
     }
 
@@ -451,6 +584,19 @@ enum BCDGOGContent {
         return added.isEmpty ? nil : Available(buildID: build.id, version: build.version, dlc: added.sorted(), newerBuild: false)
     }
 
+    // Older updaters could leave any of several files at a shared path, even when the
+    // installed build lists the right one last. Keep the key for removals, but check its
+    // bytes on disk. A per-depot identity map would hide duplicates within one depot.
+    private static func recordInstalledFiles(_ object: [String: Any], in old: inout [String: String?]) throws {
+        guard let items = (object["depot"] as? [String: Any])?["items"] as? [[String: Any]] else { return }
+        for item in items where item["type"] as? String == "DepotFile" {
+            try Task.checkCancellation()
+            guard let path = item["path"] as? String, !(item["flags"] as? [String] ?? []).contains("support") else { continue }
+            let key = BCDContentPaths.fold(path.replacingOccurrences(of: "\\", with: "/"))
+            old.updateValue(old[key] == nil ? BCDGOGUpdate.identity(ofItem: item) : nil, forKey: key)
+        }
+    }
+
     /// What a plan for an installed game compares with (build 632): an update or a repair plans only the files the game lacks or has
     /// wrong.
     struct Current {
@@ -458,12 +604,50 @@ enum BCDGOGContent {
         var kind: BCDGOGJobKind
         /// The game's folder on the device.
         var folder: URL
-        /// The installed build's depot manifests (their hashes are on the record): an update compares with them, so the disk is not read.
+        /// An update can skip reading files with unique, matching identities in the installed build's depots.
         var oldDepots: [String]
         /// The language the game was installed in: kept, so the files of another language are not taken for removed ones.
         var language: String
         /// Bytes read and bytes to read, while files are being checked (a repair's progress).
         var report: @Sendable (Int64, Int64) -> Void = { _, _ in }
+    }
+
+    /// Keep the sizes of files the existing checks leave out of the download. Several depots can name the same file.
+    final class CurrentFiles {
+        private var sizes = [String: Int64]()
+
+        func record(_ folded: String, size: Int64) {
+            sizes[folded] = size
+        }
+
+        func tracking(_ check: ((BCDGOGFileFacts) -> Bool)?) -> ((BCDGOGFileFacts) -> Bool)? {
+            guard let check else { return nil }
+            return { facts in
+                guard check(facts) else { return false }
+                self.record(BCDContentPaths.fold(facts.path), size: facts.size)
+                return true
+            }
+        }
+
+        func include(_ accepted: CurrentFiles) {
+            sizes.merge(accepted.sizes) { _, new in new }
+        }
+
+        // A path no longer in the game depots can still be supplied by support data or a
+        // dependency. Only successful additions appear in the plan or the retained files.
+        func removed(_ candidates: [String], plan: BCDContentPlan) -> [String] {
+            var gone = Set(candidates.filter { sizes[$0] == nil })
+            if !gone.isEmpty { gone.subtract(plan.files.lazy.map { BCDContentPaths.fold($0.path) }) }
+            return Array(gone.sorted().prefix(20_000))
+        }
+
+        func installBytes(for plan: BCDContentPlan) -> Int64 {
+            guard !sizes.isEmpty else { return plan.totalBytes }
+            // A staged replacement wins over any match at the same path.
+            return plan.files.reduce(sizes.values.reduce(0, +)) { bytes, file in
+                bytes - (sizes[BCDContentPaths.fold(file.path)] ?? 0) + file.size
+            }
+        }
     }
 
     /// The plan to install `build` of the game `key.id`: its depots for the device's language,
@@ -498,7 +682,7 @@ enum BCDGOGContent {
         var builder = try BCDContentPlanBuilder(key: key, title: title, version: build.id, folder: folder)
 
         // An update or a repair: which files are right already.
-        var isCurrent: ((BCDGOGFileFacts) -> Bool)?
+        var matches: ((BCDGOGFileFacts) -> Bool)?
         var old: [String: String?]?
         if let current {
             if current.kind == .update, !current.oldDepots.isEmpty {
@@ -506,7 +690,8 @@ enum BCDGOGContent {
                     var map: [String: String?] = [:]
                     for hash in current.oldDepots {
                         try Task.checkCancellation()
-                        map.merge(BCDGOGUpdate.identities(ofDepot: try await fetch(depotURL(hash, near: build.link), false))) { _, new in new }
+                        let object = try await fetch(depotURL(hash, near: build.link), false)
+                        try recordInstalledFiles(object, in: &map)
                     }
                     old = map
                 } catch {
@@ -516,7 +701,7 @@ enum BCDGOGContent {
             }
             let meter = Meter(total: chosen.reduce(0) { $0 + $1.size })
             let oldMap = old
-            isCurrent = { facts in
+            matches = { facts in
                 guard let url = BCDGOGUpdate.existing(facts.path, in: current.folder) else { return false }
                 if let known = oldMap?[BCDContentPaths.fold(facts.path)], let before = known, let after = facts.identity {
                     var info = stat()
@@ -526,11 +711,14 @@ enum BCDGOGContent {
             }
         }
 
+        let currentFiles = CurrentFiles()
         var total = DepotResult()
+        let overlay = current == nil ? nil : Overlay(needsIdentity: old != nil)
         for depot in chosen {
             try Task.checkCancellation()
             let object = try await fetch(depotURL(depot.manifest, near: build.link), false)
-            let added = try add(depot: object, product: depot.productID, to: &builder, containers: containers, isCurrent: isCurrent)
+            let added = try add(depot: object, product: depot.productID, to: &builder, containers: containers,
+                                isCurrent: matches, overlay: overlay)
             total.files += added.files
             total.support += added.support
             total.links += added.links
@@ -538,20 +726,29 @@ enum BCDGOGContent {
             total.kept += added.kept
             total.seen += added.seen
             total.current += added.current
-            total.currentBytes += added.currentBytes
         }
+        if let overlay, let matches {
+            try overlay.apply(to: &builder, isCurrent: matches, currentFiles: currentFiles, result: &total)
+        }
+        try Task.checkCancellation()
         // Build 663 (agent K7G's finding): in an update or a repair a game file that is right already is not in the builder, so a support
         // app/ file of the same path was laid over it; the depots' own list is asked, as generation 1 does (an install has every game file
         // in the builder, and addSupportFiles' own test keeps the game's file there).
-        let listed = Set(total.seen)
-        let kept = total.kept.filter { !listed.contains(BCDContentPaths.fold($0.path)) }
+        let listed = overlay?.latest ?? [:]
+        let kept = total.kept.filter { listed[BCDContentPaths.fold($0.path)] == nil }
         total.support += total.kept.count - kept.count
-        let supportKept = addSupportFiles(kept, to: &builder, isCurrent: isCurrent)
+        let supportKept = addSupportFiles(kept, to: &builder, isCurrent: currentFiles.tracking(matches))
         total.support += supportKept.skipped
         var setup: GOGSetup.Plan?
         if redistributables, !manifest.dependencies.isEmpty {
-            setup = try await addRedistributables(manifest.dependencies, hasMsiexec: hasMsiexec, to: &builder, isCurrent: isCurrent, fetch: fetch)
+            // A dependency wins over staged game and support files, even if the disk still holds its bytes.
+            let check = matches.map { compare in
+                { [builder] (facts: BCDGOGFileFacts) in !builder.hasFile(facts.path) && compare(facts) }
+            }
+            setup = try await addRedistributables(manifest.dependencies, hasMsiexec: hasMsiexec, to: &builder,
+                                                  isCurrent: check, currentFiles: currentFiles, fetch: fetch)
         }
+        try Task.checkCancellation()
         let plan = try builder.build()
         var info = BCDGOGPlanInfo(productID: key.id, title: title, buildID: build.id, version: build.version, language: language,
                                   depots: chosen.map(\.manifest), dependencies: manifest.dependencies,
@@ -562,10 +759,9 @@ enum BCDGOGContent {
         }
         info.kind = current?.kind ?? .install
         info.dlc = Array(Set(chosen.map(\.productID)).subtracting([key.id])).sorted()
-        info.installBytes = plan.totalBytes + total.currentBytes
+        info.installBytes = currentFiles.installBytes(for: plan)
         if let old, current?.kind == .update {
-            let now = Set(total.seen)
-            info.removed = old.keys.filter { !now.contains($0) }.sorted().prefix(20_000).map { $0 }
+            info.removed = currentFiles.removed(old.keys.filter { listed[$0] == nil }, plan: plan)
         }
         BCDContentLog.write("[gog-content] plan product=\(key.id) kind=\(info.kind?.rawValue ?? "install") depots=\(chosen.count) dlc=\(info.dlc?.count ?? 0) " +
                             "files=\(plan.files.count) current=\(total.current) removed=\(info.removed?.count ?? 0) " +
@@ -593,7 +789,8 @@ enum BCDGOGContent {
     /// downloaded one's file list is read from GOG's CDN and added (group "redist"). A redistributable whose list cannot be
     /// read or planned is left out with a note; a repository that cannot be read leaves all out. Only a cancel is thrown.
     static func addRedistributables(_ ids: [String], hasMsiexec: Bool, to builder: inout BCDContentPlanBuilder,
-                                    isCurrent: ((BCDGOGFileFacts) -> Bool)? = nil, fetch: Fetch) async throws -> GOGSetup.Plan {
+                                    isCurrent: ((BCDGOGFileFacts) -> Bool)? = nil, currentFiles: CurrentFiles? = nil,
+                                    fetch: Fetch) async throws -> GOGSetup.Plan {
         func cancelled(_ error: Error) -> Bool { error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled }
         let wanted: GOGSetup.Plan
         do {
@@ -610,18 +807,48 @@ enum BCDGOGContent {
         var result = GOGSetup.Plan(download: [], run: [], notes: wanted.notes)
         var failed = Set<String>()
         var files = 0
+        // Keep a checkpoint only from the first pending generation-2 dependency write.
+        var checkpoint: BCDContentPlanBuilder?
+        var accepted: [(depot: [String: Any], matches: [Bool])] = []
+        // For paths with a pending dependency write, did the last accepted entry match the disk?
+        var keepOnDisk = [String: Bool]()
         for dependency in wanted.download {
             try Task.checkCancellation()
             var trial = builder
             do {
                 guard let url = dependencyDepotURL(dependency.manifest) else { throw BCDGOGError.badReply("dependency-hash") }
-                let added = try add(depot: try await fetch(url, false), product: redistGroup, to: &trial, containers: false, isCurrent: isCurrent)
+                // Commit matches with the trial builder only after the whole dependency passes its checks.
+                let trialFiles = CurrentFiles()
+                let depot = try await fetch(url, false)
+                var matches = [Bool]()
+                let check = currentFiles == nil ? isCurrent : trialFiles.tracking(isCurrent).map { compare in
+                    { (facts: BCDGOGFileFacts) in
+                        let same = compare(facts)
+                        matches.append(same)
+                        return same
+                    }
+                }
+                let added = try add(depot: depot, product: redistGroup, to: &trial, containers: false, isCurrent: check)
                 guard added.files + added.current > 0 else { throw BCDGOGError.badReply("dependency-empty") }
                 if wanted.run.contains(where: { $0.id == dependency.id }), !trial.hasFile(dependency.executable),
                    !added.seen.contains(BCDContentPaths.fold(dependency.executable)) {
                     throw BCDGOGError.badReply("dependency-installer")
                 }
+                if !matches.isEmpty, added.files > 0 || checkpoint != nil {
+                    if checkpoint == nil { checkpoint = builder }
+                    // A list made entirely of disk matches writes nothing. Explicit folders
+                    // and container chunks still affect directory spelling and chunk order.
+                    let body = depot["depot"] as? [String: Any]
+                    if added.files > 0 || body?["smallFilesContainer"] != nil ||
+                        (body?["items"] as? NSArray)?.count != added.current {
+                        accepted.append((depot, matches))
+                    }
+                    for (path, same) in zip(added.seen, matches) where !same || keepOnDisk[path] != nil {
+                        keepOnDisk[path] = same
+                    }
+                }
                 builder = trial
+                currentFiles?.include(trialFiles)
                 files += added.files
             } catch {
                 if cancelled(error) { throw CancellationError() }
@@ -629,6 +856,19 @@ enum BCDGOGContent {
                 result.notes.append(GOGSetupNote(id: dependency.id, name: dependency.name, note: "Could not be read from GOG this time."))
                 BCDContentLog.write("[gog-setup] a redistributable was not planned reason=\(reasonText(error))")
             }
+        }
+        if var rebuilt = checkpoint, keepOnDisk.values.contains(true) {
+            // Rebuild only when a later match cancels an earlier dependency write. Use the
+            // accepted manifests and checks in order, without fetching or reading files again.
+            files = 0
+            for (depot, matches) in accepted {
+                var checks = matches.makeIterator()
+                let added = try add(depot: depot, product: redistGroup, to: &rebuilt, containers: false) { facts in
+                    checks.next() == true || keepOnDisk[BCDContentPaths.fold(facts.path)] == true
+                }
+                files += added.files
+            }
+            builder = rebuilt
         }
         result.run = wanted.run.filter { !failed.contains($0.id) }
         BCDContentLog.write("[gog-setup] plan asked=\(ids.count) files=\(files) run=\(result.run.count) left-out=\(result.notes.count)")
@@ -640,12 +880,18 @@ enum BCDGOGContent {
     static func addSupportFiles(_ kept: [SupportFile], to builder: inout BCDContentPlanBuilder,
                                 isCurrent: ((BCDGOGFileFacts) -> Bool)? = nil) -> (scripts: Int, app: Int, skipped: Int) {
         var scripts = 0, app = 0, skipped = 0
+        // Files already on disk are absent from the builder but still take precedence over later support files.
+        var currentPaths = Set<String>()
         for file in kept {
             guard !builder.hasFile(file.path) else { skipped += 1; continue }
-            // An update or a repair: the game has this one right already (it counts as added: it is part of the game).
-            if let isCurrent, isCurrent(BCDGOGFileFacts(path: file.path, size: file.size, digest: file.digest, chunks: file.chunks, identity: nil)) {
-                if file.isScript { scripts += 1 } else { app += 1 }
-                continue
+            if let isCurrent {
+                let folded = BCDContentPaths.fold(file.path)
+                guard !currentPaths.contains(folded) else { skipped += 1; continue }
+                if isCurrent(BCDGOGFileFacts(path: file.path, size: file.size, digest: file.digest, chunks: file.chunks, identity: nil)) {
+                    currentPaths.insert(folded)
+                    if file.isScript { scripts += 1 } else { app += 1 }
+                    continue
+                }
             }
             var trial = builder
             do {

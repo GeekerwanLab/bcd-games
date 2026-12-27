@@ -2,6 +2,8 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Host test for GOG's DLC, update and repair in BCD (tests/host/check-gog-update.py). Synthetic data only; GOG is never contacted.
+// Modified 2026-12-27 for GLaDiOS: check GOG game and dependency overlays, retained bytes and pending plans when resuming.
+
 import CryptoKit
 import Foundation
 
@@ -155,6 +157,132 @@ func lay(_ files: [(String, Data)]) {
         try! data.write(to: url)
     }
 }
+
+// The recorded size covers the same files as a fresh install, even when the download is empty.
+do {
+    let game = bytes("game"), app = bytes("sample"), script = bytes("trial"), runtime = bytes("library")
+    let support = ["flags": ["support"]]
+    let items = depot([file("Game.bin", [game], packed: 1),
+                       file("app\\Extra.cfg", [app], packed: 2, extra: support),
+                       file("app/EXTRA.cfg", [app], packed: 3, extra: support),
+                       file("goggame-1234567890.script", [script], packed: 4, extra: support),
+                       file("ignored.dat", [R1], packed: 5, extra: support)])
+    var manifest = buildJSON
+    manifest["dependencies"] = ["Mini", "DirectX", "Incomplete"]
+    let repository: [[String: Any]] = [
+        ["dependencyId": "Mini", "manifest": hash("e"), "size": 999],
+        ["dependencyId": "DirectX", "manifest": hash("f"), "size": 777],
+        ["dependencyId": "Incomplete", "manifest": hash("a"), "executable": ["path": "missing.exe"]]
+    ]
+    func sizePlan(_ current: BCDGOGContent.Current?, replace: Bool = false) async throws -> (plan: BCDContentPlan, info: BCDGOGPlanInfo) {
+        try await BCDGOGContent.plan(planKey(), title: "Game", build: build78, preferred: [], containers: false,
+                                     redistributables: true, current: current) { url, _ in
+            if url == build78.link { return manifest }
+            if url == BCDGOGContent.repositoryURL { return ["repository_manifest": "https://cdn.gog.com/repo"] }
+            if url.lastPathComponent == "repo" { return ["depots": repository] }
+            if url.lastPathComponent == hash("b") { return items }
+            if url.lastPathComponent == hash("9") {
+                // Previously ordinary files now supplied by support data or a dependency.
+                return depot([file("EXTRA.cfg", [app], packed: 2), file("lib\\R.bin", [runtime], packed: 7),
+                              file("leftover.bin", [R1], packed: 6), file("Gone.dll", [G1], packed: 8)])
+            }
+            if url.lastPathComponent == hash("a") { return depot([file("leftover.bin", [R1], packed: 6)]) }
+            if url.lastPathComponent == hash("e") {
+                var files = [file("Lib\\r.bin", [runtime], packed: 7), file("lib/R.bin", [runtime], packed: 8)]
+                if replace { files.append(file("extra.CFG", [bytes("new")], packed: 9)) }
+                return depot(files)
+            }
+            throw BCDGOGError.badReply("unexpected fixture")
+        }
+    }
+    let migrated = BCDGOGContent.Current(kind: .update, folder: installed, oldDepots: [hash("9")], language: "en-US")
+    for bytesChanged in [false, true] {
+        lay([("Extra.cfg", bytesChanged ? G1 : app), ("Lib/r.bin", bytesChanged ? G1 : runtime),
+             ("leftover.bin", R1), ("Gone.dll", G1)])
+        let result = try await sizePlan(migrated)
+        check(result.info.removed == ["gone.dll", "leftover.bin"] && result.info.installBytes == 22,
+              "update: keep support and accepted dependency paths after a role change, changed=\(bytesChanged)")
+    }
+    let fresh = try await sizePlan(nil)
+    check(fresh.plan.totalBytes == 22 && fresh.info.installBytes == 22 && fresh.info.setupNotes?.map(\.id) == ["DirectX", "Incomplete"],
+          "install size uses accepted files once, ignoring repository estimates and skipped dependencies")
+    for kind in [BCDGOGJobKind.update, .repair] {
+        let current = BCDGOGContent.Current(kind: kind, folder: installed, oldDepots: fresh.info.depots, language: fresh.info.language)
+        lay([("Game.bin", game), ("Extra.cfg", app), ("goggame-1234567890.script", script), ("Lib/r.bin", runtime),
+             ("ignored.dat", R1), ("leftover.bin", R1)])
+        let kept = try await sizePlan(current)
+        check(kept.plan.files.isEmpty && kept.info.installBytes == fresh.plan.totalBytes && kept.info.setupNotes == fresh.info.setupNotes,
+              "\(kind): retained support, script and runtime count once, a rejected dependency contributes nothing")
+        let replaced = try await sizePlan(current, replace: true)
+        check(replaced.plan.totalBytes == 3 && replaced.info.installBytes == 19,
+              "\(kind): a staged replacement takes the place of a retained file at the same folded path")
+        lay([("Game.bin", game), ("Extra.cfg", bytes("broken")), ("Lib/r.bin", runtime)])
+        let partial = try await sizePlan(current)
+        check(partial.plan.totalBytes == 11 && partial.info.installBytes == fresh.plan.totalBytes,
+              "\(kind): only changed and missing support files are staged, the installed size stays complete")
+    }
+} catch {
+    check(false, "install size: \(error)")
+}
+
+// An installed dependency can supersede an earlier write, within one list or across lists.
+do {
+    let first = file("Data\\Locale.bin", [bytes("START")], packed: 810)
+    let last = file("data/LOCALE.BIN", [bytes("LAST")], packed: 811)
+    var manifest = buildJSON
+    manifest["dependencies"] = ["First", "Mini"]
+    func dependencies(_ current: BCDGOGContent.Current?, together: Bool = false, reject: Bool = false,
+                      middle: [String: Any]? = nil) async throws
+        -> (plan: BCDContentPlan, info: BCDGOGPlanInfo) {
+        var mini: [String: Any] = ["dependencyId": "Mini", "manifest": hash("f")]
+        if reject { mini["executable"] = ["path": "missing.exe"] }
+        var build = manifest
+        if together { build["dependencies"] = ["Mini"] }
+        var lists: [[String: Any]] = [["dependencyId": "First", "manifest": hash("e")], mini]
+        if middle != nil {
+            build["dependencies"] = ["First", "Mini", "After"]
+            lists.append(["dependencyId": "After", "manifest": hash("3")])
+        }
+        return try await BCDGOGContent.plan(planKey(), title: "Game", build: build78, preferred: [], containers: false,
+                                            redistributables: true, current: current) { url, _ in
+            if url == build78.link { return build }
+            if url == BCDGOGContent.repositoryURL { return ["repository_manifest": "https://cdn.gog.com/repo"] }
+            if url.lastPathComponent == "repo" { return ["depots": lists] }
+            if url.lastPathComponent == hash("b") { return depot([]) }
+            if url.lastPathComponent == hash("e") { return depot([first]) }
+            if url.lastPathComponent == hash("f") { return middle ?? depot(together ? [first, last] : [last]) }
+            if url.lastPathComponent == hash("3") {
+                return depot([file("Next/B.bin", [bytes("LAST")], packed: 811), file("Next/A.bin", [bytes("START")], packed: 810)])
+            }
+            throw BCDGOGError.badReply("unexpected depot")
+        }
+    }
+    let fresh = try await dependencies(nil)
+    check(fresh.plan.chunks.map { $0.digest?.hex } == [md5(bytes("LAST"))], "install: the last dependency wins")
+    lay([("Data/Locale.bin", bytes("LAST"))])
+    for kind in [BCDGOGJobKind.update, .repair] {
+        let current = BCDGOGContent.Current(kind: kind, folder: installed, oldDepots: fresh.info.depots, language: fresh.info.language)
+        for together in [false, true] {
+            let kept = try await dependencies(current, together: together)
+            check(kept.plan.files.isEmpty && kept.plan.directories.isEmpty && kept.info.installBytes == 4 && kept.info.setupNotes == [],
+                  "\(kind): a matching last dependency cancels an earlier write (same list: \(together))")
+        }
+        let folders = depot([last, ["type": "DepotDirectory", "path": "NEXT/Empty"]])
+        let spelled = try await dependencies(current, middle: folders)
+        check(spelled.plan.directories == ["NEXT", "NEXT/Empty"] && spelled.plan.files.map(\.path) == ["NEXT/B.bin", "NEXT/A.bin"],
+              "\(kind): a matched dependency's explicit folder still supplies the spelling of later files")
+        let container = ["chunks": [chunk(bytes("START"), packed: 810)]]
+        let ordered = try await dependencies(current, middle: ["depot": ["items": [last], "smallFilesContainer": container]])
+        check(ordered.plan.chunks.map { $0.digest?.hex } == [md5(bytes("START")), md5(bytes("LAST"))],
+              "\(kind): a matched dependency's container still registers shared chunks in order")
+        let failed = try await dependencies(current, reject: true)
+        check(failed.plan.chunks.map { $0.digest?.hex } == [md5(bytes("START"))] && failed.info.installBytes == 5
+              && failed.info.setupNotes?.map(\.id) == ["Mini"], "\(kind): a rejected dependency cannot cancel an earlier write")
+    }
+} catch {
+    check(false, "dependency order: \(error)")
+}
+
 let tampered = Data(repeating: 0x5A, count: X1.count)
 lay([("bin/game.exe", tampered), ("Data/Pak.bin", P1 + P2), ("Docs/readme.txt", R1), ("Old/Gone.dll", G1)])
 
@@ -163,6 +291,65 @@ func run(_ kind: BCDGOGJobKind, owned: Set<String>, net: Net, old: [String] = [h
     try await BCDGOGContent.plan(planKey(), title: "Game", build: build78, preferred: preferred, containers: false, ownedDLC: owned,
                                  current: .init(kind: kind, folder: installed, oldDepots: old, language: language, report: report), fetch: { try await net.answer($0, $1) })
 }
+
+// A later selected depot replaces the same path even if that copy is already on disk.
+do {
+    let base = file("Docs\\Readme.txt", [bytes("common")], packed: 801)
+    let localized = file("docs/readme.TXT", [R1], packed: 802)
+    let neutral = ["manifest": hash("b"), "productId": planKey().id, "languages": ["*"]] as [String: Any]
+    let language = ["manifest": hash("c"), "productId": planKey().id, "languages": ["zh-Hans"]] as [String: Any]
+    func overlay(_ current: BCDGOGContent.Current?, reverse: Bool = false, languageOnly: Bool = false,
+                 dependency: [String: Any]? = nil) async throws -> (plan: BCDContentPlan, info: BCDGOGPlanInfo) {
+        var manifest = buildJSON
+        manifest["depots"] = languageOnly ? [language] : (reverse ? [language, neutral] : [neutral, language])
+        if dependency != nil { manifest["dependencies"] = ["Mini"] }
+        return try await BCDGOGContent.plan(planKey(), title: "Game", build: build78, preferred: ["zh-Hans"], containers: false,
+                                            redistributables: dependency != nil, current: current) { url, _ in
+            if url == build78.link { return manifest }
+            if url == BCDGOGContent.repositoryURL { return ["repository_manifest": "https://cdn.gog.com/repository.json"] }
+            if url.lastPathComponent == "repository.json", let dependency { return ["depots": [dependency]] }
+            if url.lastPathComponent == hash("f") { return depot([base]) }
+            if url.lastPathComponent == hash("b") { return depot([base]) }
+            if url.lastPathComponent == hash("c") { return depot([localized]) }
+            if url.lastPathComponent == hash("e") { return depot([base, localized]) }
+            throw BCDGOGError.badReply("unexpected depot")
+        }
+    }
+    let fresh = try await overlay(nil)
+    check(fresh.plan.chunks.map { $0.digest?.hex } == [md5(R1)], "install: the later language depot overlays the base")
+    for kind in [BCDGOGJobKind.repair, .update] {
+        let current = BCDGOGContent.Current(kind: kind, folder: installed, oldDepots: fresh.info.depots, language: fresh.info.language)
+        let kept = try await overlay(current)
+        check(kept.plan.files.isEmpty && kept.plan.chunks.isEmpty && kept.info.installBytes == fresh.plan.totalBytes,
+              "\(kind): the installed overlay leaves no base download and counts once")
+        let reversed = try await overlay(current, reverse: true)
+        check(reversed.plan.chunks.map { $0.digest?.hex } == [md5(bytes("common"))] && reversed.info.installBytes == fresh.plan.totalBytes,
+              "\(kind): reversing the depot order changes the overlay to the base file")
+    }
+    // An older update may have left the equal-sized base file behind. Even if only the
+    // language file remains in the new build, its old manifest entry cannot vouch for the bytes.
+    let installedFile = installed.appendingPathComponent("Docs/readme.txt")
+    try bytes("common").write(to: installedFile)
+    defer { try? R1.write(to: installedFile) }
+    for old in [fresh.info.depots, [hash("e")]] {
+        let current = BCDGOGContent.Current(kind: .update, folder: installed, oldDepots: old, language: fresh.info.language)
+        let upgrade = try await overlay(current, languageOnly: true)
+        check(upgrade.plan.chunks.map { $0.digest?.hex } == [md5(R1)] && upgrade.info.removed == [],
+              "update: replace a stale overlay from \(old.count) old depot(s) when the base entry disappears")
+    }
+    // A matching dependency must still win over the pending language file, but only if accepted.
+    let update = BCDGOGContent.Current(kind: .update, folder: installed, oldDepots: fresh.info.depots, language: fresh.info.language)
+    var runtime: [String: Any] = ["dependencyId": "Mini", "manifest": hash("f")]
+    let accepted = try await overlay(update, dependency: runtime)
+    check(accepted.plan.chunks.map(\.group) == [BCDGOGContent.redistGroup], "update: a dependency overrides a staged overlay")
+    runtime["executable"] = ["path": "missing.exe"]
+    let rejected = try await overlay(update, dependency: runtime)
+    check(rejected.plan.chunks.map { $0.digest?.hex } == [md5(R1)] && rejected.info.setupNotes?.map(\.id) == ["Mini"],
+          "update: a rejected dependency leaves the language overlay intact")
+} catch {
+    check(false, "overlay: \(error)")
+}
+
 do {
     // An update compares the two builds' file lists and does not read the disk: Game.exe is the same in both, so it stays out although its bytes on the disk are wrong.
     let net = Net()
@@ -219,6 +406,24 @@ do {
     check(alone.info.dlc == [] && !alone.plan.files.map(\.path).contains("DLC/Extra.pak"), "install without the owned list: the game alone, as before")
     check(fresh.info.removed == nil && fresh.info.installBytes == fresh.plan.totalBytes, "install: nothing removed, the size is the plan's")
 
+    // Old pending records have no plan identity. The earliest ones also have no kind.
+    var legacy = fresh.info
+    legacy.kind = nil
+    let decoded = try JSONDecoder().decode(BCDGOGPlanInfo.self, from: JSONEncoder().encode(legacy))
+    check(decoded.matches(fresh.plan) && fresh.info.matches(fresh.plan), "resume: older full installs keep their plans")
+    for job in [up, rep] {
+        var pending = job.info
+        check(!pending.matches(job.plan), "resume: an older update or repair needs a fresh comparison")
+        pending.plannedIdentity = job.plan.identity
+        let saved = try JSONDecoder().decode(BCDGOGPlanInfo.self, from: JSONEncoder().encode(pending))
+        check(saved.matches(job.plan) && !saved.matches(fresh.plan), "resume: a new pending record cannot vouch for another plan of the same build")
+        pending.buildID = "77"
+        check(!pending.matches(job.plan), "resume: reject metadata for another build")
+        pending = saved
+        pending.productID = "555"
+        check(!pending.matches(job.plan), "resume: reject metadata for another product")
+    }
+
     // The owned list.
     check(BCDGOGContent.parseOwned(["owned": [1234567890, "555", "x1", 0.5, "123456789012345678901"]]) == ["1234567890", "555"], "the owned list: numbers or strings, only product ids")
     let bad = Net()
@@ -271,6 +476,43 @@ do {
           "finishUpdate: the files are in place, the removed one is gone, the staging folder is gone: \(finished.merged)")
 } catch {
     check(false, "planning: \(error)")
+}
+
+// The first usable support file wins even when it is already on disk and absent from the download plan.
+do {
+    let support = ["flags": ["support"]]
+    let first = bytes("first"), later = bytes("later")
+    // A conflicting chunk description makes the first attempt fail after addFile. Its path must stay available.
+    var rejected = file("app/Docs/readme.txt", [], packed: 700, extra: support)
+    rejected["chunks"] = [chunk(first, packed: 700), chunk(later, packed: 700)]
+    let items = depot([
+        rejected,
+        file("app\\Docs\\readme.txt", [first], packed: 701, extra: support),
+        file("App/docs/README.txt", [later], packed: 702, extra: support),
+        file("support/goggame-1234567890.script", [first], packed: 703, extra: support),
+        file("GOGGAME-1234567890.SCRIPT", [later], packed: 704, extra: support)
+    ])
+    let net = Net()
+    let fetch: BCDGOGContent.Fetch = { url, signedIn in
+        if url.lastPathComponent == hash("b") { return items }
+        return try await net.answer(url, signedIn)
+    }
+    let fresh = try await BCDGOGContent.plan(planKey(), title: "Game", build: build78, preferred: [], containers: false, fetch: fetch)
+    check(fresh.plan.files.map(\.path) == ["Docs/readme.txt", "goggame-1234567890.script"] && fresh.info.supportFiles == 3
+          && fresh.plan.chunks.map { $0.digest?.hex } == [md5(first), md5(first)], "install: first app file and script win by folded path")
+    for kind in [BCDGOGJobKind.update, .repair] {
+        lay([("docs/Readme.txt", first), ("goggame-1234567890.script", first)])
+        let current = BCDGOGContent.Current(kind: kind, folder: installed, oldDepots: fresh.info.depots, language: fresh.info.language)
+        let kept = try await BCDGOGContent.plan(planKey(), title: "Game", build: build78, preferred: [], containers: false, current: current, fetch: fetch)
+        check(kept.plan.files.isEmpty && kept.plan.chunks.isEmpty && kept.info.supportFiles == 3,
+              "\(kind): current app file and script suppress later copies just as on install")
+        lay([("docs/Readme.txt", later)])
+        let changed = try await BCDGOGContent.plan(planKey(), title: "Game", build: build78, preferred: [], containers: false, current: current, fetch: fetch)
+        check(changed.plan.identity == fresh.plan.identity && changed.info.supportFiles == 3,
+              "\(kind): wrong app file and missing script get the same first copies as on install")
+    }
+} catch {
+    check(false, "duplicate support files: \(error)")
 }
 
 print(failures == 0 ? "ALL OK" : "\(failures) FAILED")
