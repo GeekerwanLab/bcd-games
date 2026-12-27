@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: share the launch check with Help.
 
 import Combine
 import Foundation
@@ -27,7 +28,12 @@ import UniformTypeIdentifiers
 
 @objc(BCDGamePageLive)
 @MainActor final class BCDGamePageLive: NSObject, BCDGameDetailBackend {
-    var onChange: (() -> Void)? { didSet { watch() } }
+    var onChange: (() -> Void)? {
+        didSet {
+            if oldValue != nil { BCDReadinessLive.shared.stopObserving(self) }
+            watch()
+        }
+    }
     var onNotice: (() -> Void)? { didSet { watch() } }
     private var watching = Set<AnyCancellable>()
     /// "The game's own program": the install folder's programs, by App ID, once listed.
@@ -154,7 +160,8 @@ import UniformTypeIdentifiers
         d.sizeOnDisk = entry.folderBytes
         if d.lastPlayed == nil { d.lastPlayed = entry.lastPlayed }
         d.blockers = blockers(entry, appID: id)
-        d.readiness = BCDReadinessLive.shared.note(for: entry) { [weak self] in self?.onChange?() }   // round 604: what the game's programs import that this device lacks
+        let readiness = BCDReadinessLive.shared.status(for: entry, page: self)
+        d.readiness = readiness.note
         // GOG's runtimes the game's build names that BCD does not install yet.
         d.storeNote = BCDLiveStore.shared.gogNote(game.id) ?? BCDLiveStore.shared.epicNote(game.id)
             ?? BCDLiveStore.shared.eaNote(game.id) ?? BCDLiveStore.shared.amazonNote(game.id)
@@ -173,7 +180,7 @@ import UniformTypeIdentifiers
             if !desktop { d.groups.append(midiGroup(entry)) }   // round 603: BCDMidi/BCDGamePageLiveMidi.swift
             if !desktop, let sound = d.groups.lastIndex(where: { $0.id == "sound" }) { d.groups[sound].settings += soundSettings(entry) }   // round 604: BCDGamePageLiveSound.swift (audio delay, volume, resume)
             if !desktop { d.groups.append(saveBackupsGroup(game, entry)) }   // round 603: BCDSaveBackups/BCDGamePageLiveSaves.swift
-            if !desktop { d.groups.append(helpGroup(game, entry)) }   // round 604: BCDGamePageLiveHelp.swift (debug run, game feedback, launch check)
+            if !desktop { d.groups.append(helpGroup(game, readiness)) }   // round 604: BCDGamePageLiveHelp.swift (debug run, game feedback, launch check)
             if !desktop { d.groups.append(libraryGroup(entry, gog: game.store == .gog || game.store == .epic)) }
             else {
                 d.groups.append(desktopLibraryGroup(entry))

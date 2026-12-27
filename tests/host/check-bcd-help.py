@@ -136,7 +136,7 @@ check("static var prefill = \"\"" in comp and "field.text = starting.isEmpty ? n
 
 # ---- 3. the page --------------------------------------------------------------------------------------------------
 pl = code(texts["BCDGamePageLiveHelp.swift"])
-check(page_live.count("helpGroup(game, entry)") == 1 and page_live.count("helpSet(setting, to: value, for: game)") == 1 and "if !desktop { d.groups.append(helpGroup(game, entry)) }" in page_live,
+check(page_live.count("helpGroup(game, readiness)") == 1 and page_live.count("helpSet(setting, to: value, for: game)") == 1 and "if !desktop { d.groups.append(helpGroup(game, readiness)) }" in page_live,
       "the page's two hooks: the group (not for the Wine desktop) and the setting")
 start = block(pl, "private func helpStartRun(_ game: BCDGame) {")
 check("BCDDebugRunLive.shared.arm(run)" in start and "onNotice?()" in start and "BCDLiveStore.shared.play(game)" in start
@@ -150,11 +150,15 @@ check("kind: \"other\"" in pl and "FEEDBACK_KINDS = [\"bug\", \"idea\", \"other\
 numbers = block(pl, "enum BCDHelpNumbers {")
 check("tailBytes: Int = 512 * 1024" in numbers and "BCDSessionSummary.fields(" in numbers, "the numbers come from the tail of the log's own [session] line")
 check("var readiness: String? = nil" in page and "if let readiness = details.readiness { notes.append(Note(text: readiness, warning: true)) }" in page
-      and "d.readiness = BCDReadinessLive.shared.note(for: entry)" in page_live, "the launch check is a note on the page: it blocks nothing")
+      and "d.readiness = readiness.note" in page_live, "the launch check is a note on the page: it blocks nothing")
+check(page_live.count("BCDReadinessLive.shared.status(for: entry, page: self)") == 1 and "BCDReadinessLive.shared" not in pl
+      and "state.readiness = readiness.note" in pl and "state.readinessChecked = readiness.checked" in pl,
+      "Play and Help use one launch check per reload")
 
 # ---- 4. the launch check ----------------------------------------------------------------------------------------
 rl = code(texts["BCDReadinessLive.swift"])
-check("DispatchQueue.global(qos: .utility).async" in rl and "BCDReadiness.scan(root)" in rl and "guard !running.contains(root.path) else { return nil }" in rl,
+check("DispatchQueue.global(qos: .utility).async" in rl and "BCDReadiness.scan(root)" in rl
+      and "let inFlight = running[root.path] != nil" in rl and "guard !inFlight else { return Status(checked: false) }" in rl,
       "the scan runs once per folder on a utility queue")
 check(not re.search(r"\b(write|createFile|removeItem|moveItem|setenv|copyItem)\b", rl), "the live side writes nothing and sets no environment")
 core = code(texts["BCDReadinessCore.swift"])
@@ -216,6 +220,8 @@ X64, X86 = 0x8664, 0x14c
 if not swiftc:
     check(not args.require_swift, "swiftc on the host (behaviour checks)")
 else:
+    check(subprocess.run([sys.executable, str(R / "tests/host/check-bcd-readiness-live.py")]).returncode == 0,
+          "a scan notifies each waiting page once, including when nothing is missing")
     with tempfile.TemporaryDirectory(prefix="bcd-help-") as t:
         t = Path(t)
         src = t / "src"

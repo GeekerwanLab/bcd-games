@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: use the page's launch check in Help.
 
 import Foundation
 
@@ -28,7 +29,7 @@ import Foundation
 
 extension BCDGamePageLive {
     /// The section for an installed game that has its own program (not the Wine desktop).
-    func helpGroup(_ game: BCDGame, _ entry: LibraryEntry) -> BCDGameSettingGroup {
+    func helpGroup(_ game: BCDGame, _ readiness: BCDReadinessLive.Status) -> BCDGameSettingGroup {
         let drafts = BCDHelpDrafts.shared
         helpLookForNumbers(game)
         var state = BCDHelpState()
@@ -38,8 +39,8 @@ extension BCDGamePageLive {
         state.status = drafts.status[game.id]
         state.sending = drafts.sending.contains(game.id)
         state.hasLog = drafts.hasLog[game.id] ?? false
-        state.readiness = BCDReadinessLive.shared.note(for: entry) { [weak self] in self?.onChange?() }
-        state.readinessChecked = BCDReadinessLive.shared.checked(entry)
+        state.readiness = readiness.note
+        state.readinessChecked = readiness.checked
         if state.feedback.attachLog && !state.hasLog { state.feedback.attachLog = false }
         let numbers = drafts.numbers[game.id] ?? nil
         state.message = BCDGameFeedbackCore.text(game: game.title, draft: state.feedback, numbers: numbers)
