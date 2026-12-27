@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: follow the store protocol and the fork's source messages and dates.
 // BCD's game page: its rules, compiled on the host by tests/host/check-bcd-game-page.py with
 // app/Madeira/BCDStore.swift and the rules part of app/Madeira/BCDGamePage.swift, then run.
 
@@ -16,6 +17,10 @@ import SwiftUI
     func verify(_ game: BCDGame) { calls.append("verify \(game.id)") }
     func pauseDownload(_ id: String) { calls.append("pause \(id)") }
     func resumeDownload(_ id: String) { calls.append("resume \(id)") }
+    func resumeRequest(for download: BCDDownload) -> BCDDownloadResume? {
+        calls.append("resumeRequest \(download.id)")
+        return nil
+    }
     func cancelDownload(_ id: String) { calls.append("cancel \(id)") }
     func enableJIT() { calls.append("jit") }
     func signIn(_ store: BCDStoreFront) { calls.append("signin \(store)") }
@@ -120,18 +125,16 @@ func dateChecks() {
     }
     var mismatches: [String] = []
     var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
-    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     for i in 0..<4000 {
         seed = seed &* 6364136223846793005 &+ 1442695040888963407
         // From 1970 to 2100; every seventh moment is a whole second plus a fixed fraction.
         let seconds = i % 7 == 0 ? (Double(seed >> 33) / Double(1 << 31) * 4_100_000_000).rounded(.down) + 0.987
                                  : Double(seed >> 33) / Double(1 << 31) * 4_100_000_000
         let date = Date(timeIntervalSince1970: seconds)
-        let monthName = months[Int(foundation("M", date))! - 1]
-        let day = "\(Int(foundation("d", date))!) \(monthName) \(foundation("yyyy", date))"
+        let day = "\(foundation("yyyy", date))年\(foundation("M", date))月\(foundation("d", date))日"
         let wants: [(String, String, String)] = [
             ("fullDate", BCDFormat.fullDate(date), day),
-            ("dateTime", BCDFormat.dateTime(date), day + " at " + foundation("HH:mm", date)),
+            ("dateTime", BCDFormat.dateTime(date), day + " " + foundation("HH:mm", date)),
             ("reportTime", BCDFormat.reportTime(date), foundation("yyyy-MM-dd HH:mm", date)),
             ("fileStamp", BCDFormat.fileStamp(date), foundation("yyyy-MM-dd_HH-mm-ss", date)),
             ("fileStamp minutes", BCDFormat.fileStamp(date, seconds: false), foundation("yyyy-MM-dd_HH-mm", date)),
@@ -153,9 +156,10 @@ func dateChecks() {
     }
     check("dates in \(zone.identifier): every half hour of 15 months, including the clock changes", edge.isEmpty, edge.prefix(5))
     let nowDate = Date(timeIntervalSince1970: 1_790_000_000)
+    let olderDate = Date(timeIntervalSince1970: 1_600_000_000)
     check("dates in \(zone.identifier): shortDate drops this year only",
-          BCDFormat.shortDate(nowDate, now: nowDate).split(separator: " ").count == 2
-          && BCDFormat.shortDate(Date(timeIntervalSince1970: 1_600_000_000), now: nowDate).hasSuffix(" 2020"))
+          BCDFormat.shortDate(nowDate, now: nowDate) == foundation("M月d日", nowDate)
+          && BCDFormat.shortDate(olderDate, now: nowDate) == foundation("yyyy年M月d日", olderDate))
     // "2026-10-18" is that day (at noon) in the zone; shapes that are not a real day are nil.
     check("dates in \(zone.identifier): day(\"2026-10-18\") is that day at noon", BCDFormat.day("2026-10-18").map { foundation("yyyy-MM-dd HH:mm", $0) } == "2026-10-18 12:00")
     check("dates in \(zone.identifier): day() takes leap days and nothing else",
@@ -166,15 +170,15 @@ func dateChecks() {
           && BCDFormat.day("0000-01-01") == nil)
     // "Last played": today, yesterday, a date.
     check("dates in \(zone.identifier): dayWord says Today, Yesterday and the date",
-          BCDFormat.dayWord(nowDate, now: nowDate) == "Today" && BCDFormat.dayWord(nowDate.addingTimeInterval(-86_400), now: nowDate) == "Yesterday"
+          BCDFormat.dayWord(nowDate, now: nowDate) == "今天" && BCDFormat.dayWord(nowDate.addingTimeInterval(-86_400), now: nowDate) == "昨天"
           && BCDFormat.dayWord(nowDate.addingTimeInterval(-3 * 86_400), now: nowDate) == BCDFormat.fullDate(nowDate.addingTimeInterval(-3 * 86_400)))
     check("dates: dates that are no moment (infinite, NaN, distant) do not trap",
-          BCDFormat.fullDate(Date(timeIntervalSinceReferenceDate: .infinity)) == "1 Jan 1970"
+          BCDFormat.fullDate(Date(timeIntervalSinceReferenceDate: .infinity)) == "1970年1月1日"
           && BCDFormat.logClock(Date(timeIntervalSinceReferenceDate: .nan)) == "00:00:00.000"
           && !BCDFormat.dateTime(.distantPast).isEmpty && !BCDFormat.dateTime(.distantFuture).isEmpty)
     if verifyFresh {
         check("dates in \(zone.identifier): reused references equal fresh formatters for \(referenceComparisons) calls",
-              referenceComparisons == 61_121 && referenceMismatches.isEmpty, referenceMismatches.prefix(5))
+              referenceComparisons == 61_123 && referenceMismatches.isEmpty, referenceMismatches.prefix(5))
     }
 }
 
@@ -240,8 +244,8 @@ func dateChecks() {
         p = plan(big)
         check("not installed: Install on this device, its size and the room left",
               p.main?.action == .install(.device)
-              && p.installLine == "\(BCDFormat.bytes(98_000_000_000)) on this device, \(BCDFormat.bytes(50_000_000_000)) free"
-              && p.notes.contains { $0.text.contains("It needs") && $0.warning }, p)
+              && p.installLine == "\(BCDFormat.bytes(98_000_000_000)) 安装到本机，可用 \(BCDFormat.bytes(50_000_000_000))"
+              && p.notes.contains { $0.text == "需要 \(BCDFormat.bytes(98_000_000_000))，本机剩余 \(BCDFormat.bytes(50_000_000_000))。" && $0.warning }, p)
         var external = system
         external.freeExternalBytes = 400_000_000_000
         external.externalDriveName = "SSD"
@@ -252,8 +256,8 @@ func dateChecks() {
         p = plan(big, nil, external)
         check("the drive chosen for Steam installs: Install goes there, this device beside it, the line names the drive",
               p.main?.action == .install(.externalDrive) && p.others.contains { $0.action == .install(.device) }
-              && p.installLine == "\(BCDFormat.bytes(98_000_000_000)) on SSD, \(BCDFormat.bytes(400_000_000_000)) free"
-              && !p.notes.contains { $0.text.contains("It needs") }, p)
+              && p.installLine == "\(BCDFormat.bytes(98_000_000_000)) 安装到「SSD」，可用 \(BCDFormat.bytes(400_000_000_000))"
+              && p.notes.isEmpty, p)
         p = plan(BCDGame(id: "g", title: "G", store: .gog, state: .notInstalled, size: 1_000), nil, external)
         check("a GOG game installs on this device only", p.main?.action == .install(.device)
               && !p.others.contains { $0.action == .install(.externalDrive) }, p)
@@ -297,23 +301,23 @@ func dateChecks() {
         check("at most two lines, the engine's reason first", p.notes.count == 2 && p.notes[0].text == "You're not signed in to Steam.", p)
         var noMemory = system
         noMemory.increasedMemoryLimit = false
+        let memoryWarning = BCDGamePagePlan.Note(text: "当前签名没有提高内存上限的权限，大型游戏可能提前退出。",
+                                                warning: true, memoryGuide: true)
         p = plan(ready, nil, noMemory)
-        check("no increased memory limit: the memory note, first", p.notes.first?.text.contains("increased memory limit") == true
-              && p.notes.first?.text.contains("extended virtual addressing") == false, p)
+        check("no increased memory limit: the memory note and guide first", p.notes.first == memoryWarning, p)
         noMemory.extendedAddressing = false
         p = plan(ready, nil, noMemory)
         // Owner, 2026-10-22: only the increased memory limit is named; extended virtual addressing did not change the
         // address map on any iOS version in the logs, so a missing VA+ gets no note of its own and no mention.
-        check("neither limit nor extended addressing: the memory note only, GetMoreRam named",
-              p.notes.first?.text.contains("lacks the increased memory limit, so") == true && p.notes.first?.text.contains("GetMoreRam") == true
-              && !p.notes.contains { $0.text.contains("virtual addressing") }, p)
+        check("neither limit nor extended addressing: only the memory warning with the repair guide",
+              p.notes == [memoryWarning], p)
         // Round 625 (owner's item 19): a 6 GB iPhone with the increased limit lets apps use 4095 MB; a game of 8 GiB or more gets a note before Play.
         var fourGB = system
         fourGB.memoryLimitBytes = 4095 << 20
         let sekiro = BCDGame(id: "steam.814380", title: "Sekiro", store: .steam, state: .ready, size: 15_000_000_000)
         p = plan(sekiro, nil, fourGB)
         check("a 4 GB-limit device and a large game: the note before Play (not a warning)",
-              p.notes.count == 1 && p.notes[0].text.hasPrefix("iOS lets apps use about ") && p.notes[0].text.contains("BCD tries a swap file next")
+              p.notes.count == 1 && p.notes[0].text.hasPrefix("iOS lets apps use about ") && p.notes[0].text.contains("GLaDiOS tries a swap file next")
               && !p.notes[0].warning, p)
         let small = BCDGame(id: "steam.105600", title: "Terraria", store: .steam, state: .ready, size: 500_000_000)
         p = plan(small, nil, fourGB)
@@ -328,7 +332,7 @@ func dateChecks() {
         p = plan(folderGame, nil, tiny)
         check("a 2.3 GB-limit device and an entry of unknown size: the note before Play, with the graphics hint (not a warning)",
               p.notes.count == 1 && p.notes[0].text.hasPrefix("iOS lets apps use about ") && p.notes[0].text.contains("which is little for most PC games")
-              && p.notes[0].text.contains("BCD tries a swap file next") && p.notes[0].text.contains("lowest graphics settings") && !p.notes[0].warning, p)
+              && p.notes[0].text.contains("GLaDiOS tries a swap file next") && p.notes[0].text.contains("lowest graphics settings") && !p.notes[0].warning, p)
         p = plan(sekiro, nil, tiny)
         check("a large game on the 2.3 GB device: the same note, once", p.notes.count == 1 && p.notes[0].text.contains("which is little for most PC games"), p)
         p = plan(small, nil, tiny)
@@ -339,18 +343,19 @@ func dateChecks() {
         tinyNoLimit.increasedMemoryLimit = false
         p = plan(folderGame, nil, tinyNoLimit)
         check("without the increased limit on the 2.3 GB device: that install's own note instead, never both",
-              p.notes.count == 1 && p.notes[0].text.contains("lacks the increased memory limit"), p)
+              p.notes == [memoryWarning], p)
         var fourGBNoLimit = fourGB
         fourGBNoLimit.increasedMemoryLimit = false
         p = plan(sekiro, nil, fourGBNoLimit)
         check("without the increased limit: that install's own note instead, never both",
-              p.notes.count == 1 && p.notes[0].text.contains("lacks the increased memory limit"), p)
+              p.notes == [memoryWarning], p)
         var noVA = system
         noVA.extendedAddressing = false
         p = plan(ready, nil, noVA)
-        check("no extended addressing alone: no note about it", !p.notes.contains { $0.text.contains("virtual addressing") }, p)
+        check("no extended addressing alone: no note about it", p.notes.isEmpty, p)
         p = plan(big, nil, noVA)
-        check("the missing entitlement does not concern a game that is not installed", p.notes.isEmpty || !p.notes.contains { $0.text.contains("virtual addressing") }, p)
+        check("the missing entitlement does not concern a game that is not installed",
+              p.notes == plan(big).notes && !p.notes.contains { $0.memoryGuide || $0.text.contains("virtual addressing") }, p)
         // Wine Mono: the last start of this game died for want of it (Panzer Paladin, 2026-10-20), and the device still has none.
         var needsMono = none
         needsMono.needsWineMono = true
@@ -365,7 +370,7 @@ func dateChecks() {
               p.notes.count == 2 && p.notes[0].fix?.action == .enableJIT && p.notes[1].text == monoText, p)
         p = plan(ready, nil, noMemory, others: true, needsMono)
         check("Wine Mono before the memory note and the rest, two lines at most",
-              p.notes.count == 2 && p.notes[0].text == monoText && p.notes[1].text.contains("increased memory limit"), p)
+              p.notes.count == 2 && p.notes[0].text == monoText && p.notes[1] == memoryWarning, p)
         p = plan(ready, nil, worst, others: true, blocked)
         check("the engine's reason still comes before everything", p.notes.first?.text == "You're not signed in to Steam.", p)
         var blockedMono = blocked
@@ -393,8 +398,8 @@ func dateChecks() {
         check("a changed setting shows its choice, and is marked", thirty.summary == "30 FPS" && thirty.changed && !fps.changed)
         check("a switch reads On or Off", avx.summary == "On" && avx.changed)
         let display = BCDGameSettingGroup(id: "display", title: "Display", symbol: "display", settings: [fps, avx])
-        check("a section's line: its changed settings, else BCD's own", display.summary == "AVX on"
-              && BCDGameSettingGroup(id: "x", title: "X", symbol: "x", settings: [fps]).summary == "As BCD sets it", display.summary)
+        check("a section's line: its changed settings, else GLaDiOS's own", display.summary == "AVX on"
+              && BCDGameSettingGroup(id: "x", title: "X", symbol: "x", settings: [fps]).summary == "As GLaDiOS sets it", display.summary)
         check("Steam Cloud in a word or two", BCDCloudSaves.differ(2).summary == "2 differ" && BCDCloudSaves.synced(matching: 0).summary == "No saves yet")
 
         // The facts.
@@ -420,18 +425,36 @@ func dateChecks() {
               && !facts.contains { $0.hasPrefix("Download:") }, facts)
         check("  and with neither figure, no size line at all", !BCDGameFact.list(unsized, none).contains { $0.label.contains("size") || $0.label == "Download" })
         p = plan(unsized, nil, nil, sized)
-        check("the install line says 'About' for Steam's figure, and the room left",
-              p.installLine == "About \(BCDFormat.bytes(30_000_000_000)) on this device, \(BCDFormat.bytes(50_000_000_000)) free", p)
+        check("the install line marks Steam's figure as an estimate and shows the room left",
+              p.installLine == "约 \(BCDFormat.bytes(30_000_000_000)) 安装到本机，可用 \(BCDFormat.bytes(50_000_000_000))", p)
         var roomy = sized
         roomy.installBytes = 80_000_000_000
         p = plan(unsized, nil, nil, roomy)
-        check("  and warns when the device has less room: 'It needs about'",
-              p.notes.contains { $0.warning && $0.text == "It needs about \(BCDFormat.bytes(80_000_000_000)); this device has \(BCDFormat.bytes(50_000_000_000)) free." }, p)
+        check("  and warns with the estimated size when the device has less room",
+              p.notes.contains { $0.warning && $0.text == "需要 约\(BCDFormat.bytes(80_000_000_000))，本机剩余 \(BCDFormat.bytes(50_000_000_000))。" }, p)
         p = plan(unsized, nil, nil, none)
-        check("  and without a figure the line is as before", p.installLine == "On this device, \(BCDFormat.bytes(50_000_000_000)) free", p)
+        check("  and without a figure the line is as before", p.installLine == "安装到本机，可用 \(BCDFormat.bytes(50_000_000_000))", p)
         p = plan(big, nil, nil, sized)
-        check("  a size the store gave wins over Steam's estimate (no 'About')",
-              p.installLine == "\(BCDFormat.bytes(98_000_000_000)) on this device, \(BCDFormat.bytes(50_000_000_000)) free", p)
+        check("  a size the store gave wins over Steam's estimate",
+              p.installLine == "\(BCDFormat.bytes(98_000_000_000)) 安装到本机，可用 \(BCDFormat.bytes(50_000_000_000))", p)
+
+        // The page uses the same on-demand storage threshold as the installer.
+        var mac = none
+        mac.deckMacInstall = true
+        mac.installBytes = DeckMacPacks.suggestedFree + 1
+        mac.deckEdition = BCDGameSetting(id: "edition", title: "Edition", kind: .choice([
+            BCDGameChoice(value: "macos", label: "Full"),
+            BCDGameChoice(value: DeckMacPacks.edition, label: "On demand")
+        ]), value: "macos")
+        var space = system
+        space.freeDeviceBytes = DeckMacPacks.suggestedFree
+        p = plan(unsized, nil, space, mac)
+        check("at the storage threshold the warning offers the on-demand edition",
+              p.notes.first?.warning == true && p.notes.first?.fix?.action == .set("edition", DeckMacPacks.edition), p)
+        space.freeDeviceBytes = DeckMacPacks.suggestedFree - 1
+        p = plan(unsized, nil, space, mac)
+        check("one byte below the threshold the warning offers no switch",
+              p.notes.first?.warning == true && p.notes.first?.fix == nil, p)
 
         // The questions.
         let log = BCDGameLog(file: URL(fileURLWithPath: "/tmp/war3.exe-2026-10-18_21-04-11.txt"), name: "war3.exe-2026-10-18_21-04-11.txt",
@@ -470,6 +493,8 @@ func dateChecks() {
         let recorder = Recorder()
         let store = BCDStore(actions: recorder)
         store.games = [ready, downloading]
+        check("the page store publishes both game states to the catalog",
+              store.deck.item(ready.id)?.game == ready && store.deck.item(downloading.id)?.game == downloading)
         store.downloads = [running]
         store.system = system
         let backend = Backend()
@@ -543,7 +568,7 @@ func dateChecks() {
         backend.refresh = .offline(builtIn: true, nothingOnline: false)
         model.refreshRecommended()
         await settle()
-        check("... offline: the built-in list", model.messages["recommended"] == "Offline: using the built-in list", model.messages)
+        check("... offline: the built-in list", model.messages["recommended"] == "当前离线，使用内置清单", model.messages)
         backend.refresh = .available(changes: 3)
         model.refreshRecommended()
         await settle()
@@ -554,7 +579,7 @@ func dateChecks() {
         model.refreshRecommended()
         await settle()
         model.answer(true)
-        check("... applied: Updated, with the count", backend.calls.last == "apply" && model.messages["recommended"] == "Updated: 3 changes",
+        check("... applied: Updated, with the count", backend.calls.last == "apply" && model.messages["recommended"] == "已更新 3 处配置",
               model.messages)
         model.request(.restoreSaves(URL(fileURLWithPath: "/tmp/s.zip")))
         model.answer(true)
@@ -595,13 +620,15 @@ func dateChecks() {
 
         // Epic Cloud (build 632): the page's cloud words are Epic's for an Epic game and Steam's by default; off until the player turns it on, and turning on asks first.
         let epicNames = BCDCloudNames(store: "Epic Games", cloud: "Epic Cloud", backups: "Epic Cloud Backups", front: .epic, optIn: true, keepsOlder: true)
-        check("Steam Cloud's words are what they were",
+        check("Steam Cloud is the default and identifies conflicts",
               BCDCloudSaves.signedOut.summary == "Sign in to Steam" && BCDCloudSaves.signedOut.explanation == "Cloud saves need a Steam sign-in."
-              && BCDCloudSaves.differ(2).explanation.hasPrefix("Steam Cloud and this device disagree on") && BCDCloudNames().cloud == "Steam Cloud")
+              && BCDCloudSaves.differ(2).explanation == "Steam Cloud与本机有 2 个存档 不一致。选择要保留的版本前，GLaDiOS 不会改动任一端。"
+              && BCDCloudNames().cloud == "Steam Cloud")
         check("Epic Cloud: the same states in Epic's words, Off and Not available beside them",
               BCDCloudSaves.signedOut.summary(epicNames) == "Sign in to Epic Games" && BCDCloudSaves.off.summary(epicNames) == "Off"
-              && BCDCloudSaves.unsupported.summary(epicNames) == "Not available" && BCDCloudSaves.differ(2).explanation(epicNames).hasPrefix("Epic Cloud and this device disagree on")
-              && BCDCloudSaves.off.explanation(epicNames).contains("writes to your Epic Games account"))
+              && BCDCloudSaves.unsupported.summary(epicNames) == "Not available"
+              && BCDCloudSaves.differ(2).explanation(epicNames) == "Epic Cloud与本机有 2 个存档 不一致。选择要保留的版本前，GLaDiOS 不会改动任一端。"
+              && BCDCloudSaves.off.explanation(epicNames).contains("开启后会写入你的 Epic Games 账户"))
         var epicCloudDetails = BCDGameDetails()
         epicCloudDetails.cloudNames = epicNames
         epicCloudDetails.cloud = .off
@@ -613,15 +640,16 @@ func dateChecks() {
         check("Epic Cloud: Keep this device's saves sends a new snapshot and the older ones stay; Use Epic Cloud's saves backs up this device's copies first",
               BCDGameAction.keepCloud(fromCloud: false).question(for: epicInstalled, details: epicCloudDetails)?.message.contains("as its newest snapshot") == true
               && BCDGameAction.keepCloud(fromCloud: true).question(for: epicInstalled, details: epicCloudDetails)?.message.contains("Epic Cloud Backups") == true)
-        check("Steam's questions are the ones they were",
+        check("Steam Cloud replaces local copies only after backing them up in the named folder",
               BCDGameAction.keepCloud(fromCloud: true).question(for: BCDGame(id: "steam.1", title: "S", store: .steam, state: .ready, size: nil), details: BCDGameDetails())?.message
-              == "Where the copies differ, Steam Cloud's replace the ones on this device. BCD backs up this device's copies first, in Files › BCD › Steam Cloud Backups.")
+              == "Where the copies differ, Steam Cloud's replace the ones on this device. GLaDiOS backs up this device's copies first, in Files › GLaDiOS › Steam Cloud Backups.")
         let epicConflict = BCDCloudConflict(name: "slot1.sav", cloudDate: Date(timeIntervalSince1970: 100), cloudBytes: 2048, deviceDate: Date(timeIntervalSince1970: 50), deviceBytes: 1024)
         check("a differing save names the store's cloud", epicConflict.lines("Epic Cloud").cloud.hasPrefix("Epic Cloud: ") && epicConflict.lines.cloud.hasPrefix("Steam Cloud: "))
         var epicDiffer = epicCloudDetails
         epicDiffer.cloud = .differ(1)
         let differPlan = BCDGamePagePlan(game: epicInstalled, download: nil, system: system, otherDownloads: false, details: epicDiffer)
-        check("Epic Cloud: saves that differ are said under Play in Epic's name", differPlan.notes.contains { $0.text.hasPrefix("Epic Cloud and this device disagree on") && $0.warning }, differPlan)
+        check("Epic Cloud: saves that differ are said under Play in Epic's name",
+              differPlan.notes.contains { $0.text == "Epic Cloud与本机有 1 个存档 不一致。请在游戏选项中选择要保留的版本。" && $0.warning }, differPlan)
 
         // Epic (milestone 1): a game BCD cannot install shows the reason and no Install; one that may not start says so beside
         // Install; with neither, the page is what it was.
@@ -651,18 +679,18 @@ func dateChecks() {
 
         // The online list's other answers, word for word.
         check("refresh lines: updated, downloaded list offline, nothing online yet, a list refused",
-              BCDRecommendedRefresh.updated(changes: 1).line == "Updated: 1 change"
-                  && BCDRecommendedRefresh.offline(builtIn: false, nothingOnline: false).line == "Offline: using the downloaded list"
-                  && BCDRecommendedRefresh.offline(builtIn: true, nothingOnline: true).line == "No list online yet: using the built-in list"
-                  && BCDRecommendedRefresh.rejected.line?.contains("the one in use stays") == true
+              BCDRecommendedRefresh.updated(changes: 1).line == "已更新 1 处配置"
+                  && BCDRecommendedRefresh.offline(builtIn: false, nothingOnline: false).line == "当前离线，使用已下载的清单"
+                  && BCDRecommendedRefresh.offline(builtIn: true, nothingOnline: true).line == "暂未发布新清单，使用内置清单"
+                  && BCDRecommendedRefresh.rejected.line == "在线清单未通过 GLaDiOS 校验，继续使用当前清单。"
                   && BCDRecommendedRefresh.available(changes: 2).line == nil)
         backend.refresh = .updated(changes: 2)
         model.refreshRecommended()
         await settle()
-        check("... a newer list the game took: Updated, without a question", model.pending == nil && model.messages["recommended"] == "Updated: 2 changes",
+        check("... a newer list the game took: Updated, without a question", model.pending == nil && model.messages["recommended"] == "已更新 2 处配置",
               model.messages)
-        check("the list's source line", BCDGameRecommendation(title: nil, version: 3).source == "List 3, built into this version of BCD."
-              && BCDGameRecommendation(title: nil, version: 4, downloaded: true).source == "List 4, downloaded.")
+        check("the list's source line", BCDGameRecommendation(title: nil, version: 3).source == "推荐配置清单 3，内置于当前版本的 GLaDiOS。"
+              && BCDGameRecommendation(title: nil, version: 4, downloaded: true).source == "推荐配置清单 4，已下载。")
 
         // Game config: saved as typed, and the count of its settings.
         check("a config's settings: one per key, notes and blank lines left out",
@@ -780,7 +808,7 @@ func dateChecks() {
                   && dlcModel.chooser?.place == .device && dlcBackend.calls.isEmpty && recorder.calls.isEmpty, dlcModel.chooser as Any)
             check("the chooser says what the download comes to: the game and the DLC chosen",
                   dlcModel.chooser?.chosenBytes == 4_500_000_000 && dlcModel.chooser?.totalBytes == 12_800_000_000 + 4_500_000_000
-                  && spaced(dlcModel.chooser?.summary) == "Download: the game \(BCDFormat.bytes(12_800_000_000)) + 3 of 3 DLC \(BCDFormat.bytes(4_500_000_000)) = \(BCDFormat.bytes(17_300_000_000))"
+                  && spaced(dlcModel.chooser?.summary) == "下载量为游戏本体 \(BCDFormat.bytes(12_800_000_000)) + 3 of 3 DLC \(BCDFormat.bytes(4_500_000_000)) = \(BCDFormat.bytes(17_300_000_000))"
                   && dlcModel.chooser?.installTitle == "Install", dlcModel.chooser?.summary as Any)
             check("a size and its unit never split across two lines (no-break spaces)",
                   dlcModel.chooser?.summary.contains("12.8\u{00A0}GB") == true && dlcModel.chooser?.summary.contains("=\u{00A0}17.3\u{00A0}GB") == true

@@ -3,6 +3,7 @@
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+# Modified 2026-12-27 for GLaDiOS: check the integrated views, link the page dependencies and fix the test decimal separator.
 """BCD's game page (app/Madeira/BCDGamePage.swift; docs/BCD-UI-ARCHITECTURE.md).
 
 Checks:
@@ -49,6 +50,8 @@ from pathlib import Path
 
 R = Path(__file__).resolve().parents[2]
 APP = R / "app/Madeira"
+DECK = R / "app/GLaDiOS"
+VIEWS = DECK / "App/Views"
 PAGE = APP / "BCDGamePage.swift"
 LIVE = APP / "BCDGamePageLive.swift"
 SAMPLE = R / "app/BCDPreview/BCDGamePageSample.swift"
@@ -89,11 +92,20 @@ def code(text):
     return "\n".join(re.split(r"(?<!:)//", line, maxsplit=1)[0] if not line.strip().startswith("///") else "" for line in text.split("\n"))
 
 
+def block(text, declaration):
+    """A multiline Swift declaration up to the closing brace at its indentation."""
+    match = re.search(r"^([ \t]*)" + re.escape(declaration) + r".*?^\1}", code(text), re.M | re.S)
+    return match.group(0) if match else ""
+
+
 page, live, sample = PAGE.read_text(), LIVE.read_text(), SAMPLE.read_text()
 
 # ---- files, layers, project --------------------------------------------------------------------
+notice = "// Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below."
 for f in (PAGE, LIVE, SAMPLE):
-    check(f"{f.relative_to(R)} starts with BCD's licence header", f.read_text().split("\n")[:3] == HEADER)
+    expected = HEADER if f == SAMPLE else [notice] + HEADER
+    check(f"{f.relative_to(R)} retains the exact licence header and applicable notices",
+          f.read_text().splitlines()[:len(expected)] == expected)
 for f, text in ((PAGE, page), (SAMPLE, sample)):
     # Words in quotes are text, not types (the page looks its live backend up by name).
     bare = re.sub(r'"(?:[^"\\]|\\.)*"', '""', code(text))
@@ -131,6 +143,13 @@ check("Play, Install and Update are exactly the store's actions",
       and "case .update: store?.actions?.update(game)" in page and page.count("actions?.play(") == 1)
 
 # ---- the live backend: every classic setting, through the classic page's own functions ------------
+display = block(live, "private func display(")
+picker = block((VIEWS / "DeckResolutionPicker.swift").read_text(), "static func setting(")
+check("live: Resolution offers this device's choices",
+      "DeckResolutionPicker.setting(entry.resolutionChoice," in display and "settings: settings" in display
+      and "let groups = ResolutionChoices.groups()" in picker and "for group in groups {" in picker
+      and "sizes += group.choices.map" in picker and 'BCDGameSetting(id: "resolution"' in picker
+      and "kind: .choice(sizes), value: value" in picker)
 for what, needle in [
     ("first sight gets the recommended settings", "if GameRecommendations.prepare(&entry, new: isNew) { changed = true }\n            if changed { LibraryModel.shared.save(entry) }"),
     ("Reset to Recommended is the engine's reset, saved", "change(game) { entry in _ = GameRecommendations.reset(&entry) }"),
@@ -140,7 +159,6 @@ for what, needle in [
     ("the list's version, day and last check are shown", "version: lists.version,"),
     ("settings save through the library", "LibraryModel.shared.save(entry)"),
     ("the game's own file is written only when a line changes", 'if (file.get(key) ?? "") != value { file.set(key, value.isEmpty ? nil : value) }'),
-    ("Resolution offers this device's choices", "ResolutionChoices.groups()"),
     ("Scaling is the engine's display modes", "DisplayMode.allCases.map"),
     ("30 and 40 FPS only with the caps this device has", "if ProMotionIntent.has30Cap || entry.fpsMode == 3"),
     ("MetalFX upscaling", 'Self.line("metalfx-upscale", "MetalFX upscaling"'),
@@ -222,33 +240,68 @@ check("live: the page closes for the engine's notices, as the classic library cl
       all(f"library.${n}.dropFirst().map {{ $0 != nil }}" in live for n in ("current", "error", "restartNotice", "jitNotice", "cloudNotice")))
 
 # ---- the controller -------------------------------------------------------------------------------
-views = page[page.index("// MARK: - Opening the page"):]
-appeared = views[views.index("private func appeared() {"):]
-appeared = appeared[:appeared.index("\n    }\n")]
+views = code(page[page.index("// MARK: - Opening the page"):])
+details = block((VIEWS / "DeckDetails.swift").read_text(), "struct DeckDetails: View")
+question = block((VIEWS / "DeckMenuSheet.swift").read_text(), "struct BCDGameQuestionView: View")
+top = block(details, "private func top(")
+choice = block(details, "private func choice(")
+move = block(details, "private func move(")
+tools = block(details, "private func tools(")
+warnings = block(details, "@ViewBuilder private func warnings(")
+check("the page presents DeckDetails with its own game, planner, Options and controller",
+      "DeckDetails(game:game,model:model,embedded:embeddedInNavigation," in views
+      and "configure:{ openOptions(.main) }" in views and "restoreControls:installButtons" in views
+      and "let plan=model.plan" in details and "top(plan,m)" in details and "tools(plan,m)" in details
+      and "warnings(plan.notes)" in details and 'focus.setNavigator("game.",owner:navigationOwner,move:move)' in details)
+appeared = block(views, "private func appeared() {")
 check("the page opens its focus layer on appearing and closes it on leaving",
       "focus.openLayer(Self.layer)" in appeared and "else { visible = false; model.leave(); focus.closeLayer(Self.layer) }" in views
       and "BCDDuoPageOwner.release(owner)" in views and "cleanup: deactivateEmbeddedPage" in appeared)
-buttons = views[views.index("private func installButtons() {"):]
-buttons = buttons[:buttons.index("\n    }\n")]
-for button, title in (("a", None), ("x", "Options"), ("y", "Update"), ("y", "Default"), ("b", "Back"), ("b", "Close")):
+buttons = block(views, "private func installButtons() {")
+for button, title in (("a", None), ("x", "Options"), ("y", "Default"), ("b", "Back"), ("b", "Close")):
     check(f"the page sets {button.upper()}" + (f" ({title})" if title else ""),
           f"BCDHint(button: .{button}, title: " + (f'"{title}"' if title else "") in buttons)
+check("Y activates the favorite button for this game",
+      'BCDHint(button:.y,title:"收藏"), { [weak focus] in focus?.activate("game.favorite") }' in buttons
+      and '.bcdFocusable("game.favorite",cornerRadius:22,action:toggle)' in details
+      and "func toggle() { hub.changeCollections { $0.toggle(game.id) } }" in details)
+check("Update remains a controller action beside Play through the plan's secondary choices",
+      "others.append(Choice(action: .update," in code(page)
+      and "ForEach(Array(plan.others.enumerated())" in tools and 'choice(item,id:"game.other.\\(i)"' in tools
+      and 'hasPrefix("game.other.")' in move
+      and "let run={ model.request(item.action) }" in choice and ".bcdFocusable(id,cornerRadius:11,action:run)" in choice)
 check("Options has a layer of its own, closed by B, and reads the settings only while open",
       "focus.openLayer(Self.panelLayer)" in views and "focus.closeLayer(Self.panelLayer)" in views
       and "model.showSettings(true)" in views and "model.showSettings(false)" in views)
 check("a question has a layer of its own; B cancels it, and the focus starts on Cancel when it deletes something",
       "focus.openLayer(Self.askLayer)" in views and "focus.closeLayer(Self.askLayer)" in views
       and '(BCDHint(button: .b, title: "Cancel"), { model.answer(false) })' in buttons
-      and 'destructive == true ? "game.ask.no" : "game.ask.yes"' in views)
-for focus_id in ('"game.main"', '"game.back"', '"game.options"', '"game.other.\\(index)"', '"game.fix.\\(index)"',
-                 '"game.panel.close"', '"game.panel.back"', '"game.panel.row." + id', '"game.panel.choice.\\(index)"',
-                 '"game.panel.save"', '"game.panel.cancel"', 'prefix + "yes"', 'prefix + "no"', '"game.panel.search"',
-                 '"game.panel.row.match.\\(match.id)"', '"game.store"'):
+      and 'focus.focused = (new?.question.destructive == true || new?.question.defaultCancel == true) ? "game.ask.no" : "game.ask.yes"' in views)
+check("the main action, Back and Options are focusable on the details screen",
+      'choice(main,id:"game.main",primary:true' in top and '.bcdFocusable("game.back",cornerRadius:22,action:close)' in details
+      and '.bcdFocusable("game.options",cornerRadius:11,action:configure)' in top)
+check("each warning's fix is a focusable choice",
+      'if let fix=note.fix { choice(fix,id:"game.fix.\\(i)",small:true) }' in warnings
+      and 'hasPrefix("game.fix.")' in move)
+check("the memory warning opens the repair guide",
+      "if note.memoryGuide {" in warnings and 'shortcut("game.fix.memory"' in warnings and "{ memoryGuide=true }" in warnings
+      and ".sheet(isPresented:$memoryGuide,onDismiss:restoreControls)" in details and "DeckMemoryGuide()" in details)
+check("the store link is focusable", '.bcdFocusable("game.store",cornerRadius:7,action:open)' in block(details, "private var facts:")
+      and 'below.append("game.store")' in move)
+for focus_id in ('"game.main"', '"game.back"', '"game.panel.close"', '"game.panel.back"', '"game.panel.row." + id',
+                 '"game.panel.choice.\\(index)"', '"game.panel.save"', '"game.panel.cancel"', '"game.panel.search"',
+                 '"game.panel.row.match.\\(match.id)"'):
     check(f"a control carries the focus id {focus_id}", focus_id in views)
+check("the focused question buttons confirm, cancel or take the alternative",
+      '.bcdFocusable(prefix+id,cornerRadius:16,action:action)' in block(question, "private func choice(")
+      and 'choice(question.confirm,id:"yes",role:question.destructive ? .destructive : nil) { answer(true) }' in question
+      and 'choice("取消",id:"no",role:.cancel) { answer(false) }' in question
+      and 'choice(other,id:"alt",role:nil,action:alternate)' in question)
 check("the question's controls are \"game.ask.yes\" and \"game.ask.no\" on the page (the card menu's question gives its own prefix)",
-      'var prefix = "game.ask."' in views and "BCDGameQuestionView(question: asked.question, answerAlternative: { model.answerAlternative() }) { model.answer($0) }" in views
-      and 'prefix + "alt"' in views)
-plain = code(views)
+      'var prefix="game.ask."' in question
+      and "BCDGameQuestionView(question: asked.question, answerAlternative: { model.answerAlternative() }) { model.answer($0) }" in views
+      and 'BCDGameQuestionView(question: asked.question, prefix: prefix + "ask.") { model.answer($0) }' in code((APP / "BCDMenu.swift").read_text()))
+plain = views
 check("every button of the page can be reached with a controller",
       len(re.findall(r"\bButton\(", plain)) - len(re.findall(r"\.bcdFocusable\(", plain)) <= 2,
       "Button( %d, .bcdFocusable( %d" % (len(re.findall(r"\bButton\(", plain)), len(re.findall(r"\.bcdFocusable\(", plain))))
@@ -271,10 +324,18 @@ check("Get the latest recommended settings sits with the recommended settings",
       'title: "Get the latest recommended settings"' in page and "run: { model.refreshRecommended() }" in page)
 
 # ---- memory and cool running ------------------------------------------------------------------------
-# BCDArtImage decodes for its own frame (points times the screen's scale; check-bcd-live pins that).
+# DeckDetails uses BCDGameArt as the hero background. Follow it to the actual frame-sized request.
+art = block((APP / "BCDComponents.swift").read_text(), "struct BCDGameArt: View")
+image = block((APP / "BCDArt.swift").read_text(), "struct BCDArtImage<")
+hero = top.partition("BCDGameArt(game:game,kind:.hero,showTitle:false)")[2]
 check("the hero art is decoded for the frame it fills, not at a fixed size",
-      "BCDArtImage(urls: game.heroArt + game.headerArt + game.coverArt, shape: shape)" in page
-      and "maxPixel" not in code(page) and "BCDGameArt(" not in code(page))
+      hero and ".frame(" not in hero and "maxPixel" not in (code(page) + details + art) and "BCDGameArt(" not in code(page)
+      and "case .hero: return game.heroArt + game.headerArt + game.coverArt" in art
+      and "BCDArtImage(urls: urls, shape: shape, glow: glow)" in art
+      and r"@Environment(\.displayScale) private var scale" in image
+      and ".onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }" in image
+      and "CGSize(width: size.width.rounded(.up) * scale, height: size.height.rounded(.up) * scale)" in image
+      and "BCDArt.shared.load(urls, pixels: pixels, fit: .fill," in image)
 for f, text in ((PAGE, page), (SAMPLE, sample)):
     plain = code(text)
     for bad in ("repeatForever", "ProgressView(", "TimelineView", "Timer.", "AsyncImage", ".blur(", "Material", "CADisplayLink"):
@@ -284,13 +345,18 @@ for f, text in ((PAGE, page), (SAMPLE, sample)):
 check("a store match's picture is decoded at the size drawn (its 92 x 35 frame)",
       "BCDArtImage(urls: match.picture.map { [$0] } ?? [], shape: 92.0 / 35.0)" in page
       and ".frame(width: 92, height: 35)" in page)
-check("the page's art comes through BCDArt (BCDArtImage, BCDArtPlaceholder, BCDGameLogo)",
-      "BCDArtImage(urls: game.heroArt + game.headerArt + game.coverArt" in page and "BCDGameLogo(game: game" in page
-      and "Image(uiImage" not in code(page))
+check("the page uses BCDArt with its placeholder and a text heading for the game title",
+      "BCDArtPlaceholder(game: game, kind: kind, showTitle: showTitle)" in art
+      and "Text(verbatim:game.title)" in top and ".accessibilityAddTraits(.isHeader)" in top
+      and "game.logoArt" not in details and "Image(uiImage" not in (code(page) + details + question + art))
 
 # ---- words ----------------------------------------------------------------------------------------
 for f, text in ((PAGE, page), (LIVE, live), (SAMPLE, sample)):
-    literals = re.findall(r'"((?:[^"\\]|\\.)*)"', code(text))
+    plain = code(text)
+    if f == LIVE:
+        # Only the environment lookup consumes this bare key. The same literal in a label must fail.
+        plain = re.sub(r'(?m)^[ \t]*\?\? GamepadInput\.optIn\("MADEIRA_PAD_EARLY_SLOT"\)[ \t]*$', "", plain)
+    literals = re.findall(r'"((?:[^"\\]|\\.)*)"', plain)
     shown = [s for s in literals if "madeira" in s.lower() and not s.startswith("env.MADEIRA_")]
     check(f"{f.name}: no \"Madeira\" in its text", not shown, shown)
 
@@ -331,17 +397,24 @@ else:
     end = page.index("// MARK: - Opening the page")
     with tempfile.TemporaryDirectory(prefix="bcd-game-page-") as tmp:
         t = Path(tmp)
-        (t / "BCDStore.swift").write_text((APP / "BCDStore.swift").read_text())
-        (t / "BCDGameDLC.swift").write_text((APP / "BCDGameDLC.swift").read_text())   # the question before a first install (the model asks it)
-        (t / "Rules.swift").write_text("import Combine\nimport Foundation\nimport SwiftUI\n\n" + page[start:end])
+        # BCDStore consumes the badge value types. Leave the engine's filesystem scanner out
+        # of the host build, keeping the real store (including applySteamBadges) and catalog.
+        integration = DECK / "App/Integration"
+        badges = (integration / "DeckSteamBadges.swift").read_text()
+        (t / "Badges.swift").write_text(badges[:badges.index("    private var cache:")] + "}\n#endif\n")
+        core = [DECK / "Core" / (name + ".swift") for name in
+                ("DeckCatalog", "DeckCollections", "DeckMacGame", "DeckMacBundle", "DeckMacJIT", "DeckMacPacks")]
+        (t / "Rules.swift").write_text(page[:page.index("import UIKit")] + page[start:end])
         (t / "Main.swift").write_text(TEST)
-        r = subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-swift-version", "5", "-o", str(t / "rules"),
-                            str(t / "BCDStore.swift"), str(t / "BCDGameDLC.swift"), str(t / "Rules.swift"), str(t / "Main.swift")],
+        r = subprocess.run(["xcrun", "swiftc", "-j", "1", "-num-threads", "1", "-parse-as-library", "-swift-version", "5",
+                            "-o", t / "rules", APP / "BCDStore.swift", APP / "BCDGameDLC.swift", integration / "DeckHub.swift",
+                            *core, t / "Badges.swift", t / "Rules.swift", t / "Main.swift"],
                            capture_output=True, text=True)
         check("the page's rules compile on their own with BCDStore.swift", r.returncode == 0, (r.stderr or r.stdout)[-3000:])
         if r.returncode == 0:
-            # The same words on every Mac: English, whatever this Mac's language.
-            r = subprocess.run([str(t / "rules"), "-AppleLocale", "en_US", "-AppleLanguages", "(en)"],
+            # A custom decimal separator also overrides en_US. Keep the exact byte and space checks.
+            r = subprocess.run([str(t / "rules"), "-AppleLocale", "en_US", "-AppleLanguages", "(en)",
+                                "-AppleICUNumberSymbols", '{"0" = ".";}'],
                                capture_output=True, text=True, timeout=120)
             print("\n".join("     " + line for line in r.stdout.strip().split("\n")))
             check("the page's rules hold (states, questions, actions)", r.returncode == 0, r.stderr[-2000:])
