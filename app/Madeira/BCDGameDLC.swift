@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: keep the DLC total with its equals sign.
 
 import Foundation
 
@@ -68,7 +69,7 @@ struct BCDDLCChooser: Equatable {
         let dlc = "\(selected.count) of \(rows.count) DLC" + (chosenBytes > 0 ? " \(fixed(chosenBytes))" : "")
         guard gameBytes > 0 else { return "Download: " + dlc }
         guard !selected.isEmpty else { return "Download: the game \(fixed(gameBytes)), no DLC" }
-        return "下载量为游戏本体 \(fixed(gameBytes)) + \(dlc) = \(fixed(totalBytes))"
+        return "下载量为游戏本体 \(fixed(gameBytes)) + \(dlc) =\u{00A0}\(fixed(totalBytes))"
     }
 
     var installTitle: String { selected.isEmpty ? "Install the game only" : "Install" }
