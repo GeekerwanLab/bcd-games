@@ -5,6 +5,7 @@
 // Modified 2026-12-27 for GLaDiOS. Exercise the production alert renderer, rule scan and language changes.
 // Modified 2026-12-27 for GLaDiOS. Check conditional rule actions, memory tiers and same-ID overrides.
 // Modified 2026-12-27 for GLaDiOS. Exercise optional DXMT, .NET and Dock explanations in both languages.
+// Modified 2026-12-27 for GLaDiOS. Cover overrides that reuse a built-in lead and cached guidance.
 
 import Foundation
 
@@ -65,6 +66,42 @@ private func makeOffer(windowsPath: String, state: AutoTuneState, ask: Bool = fa
         }
     }
 
+    static func checkReasonFields(_ rules: [AutoTuneRule], _ offer: AutoTuneOffer, _ language: String) {
+        guard let ea = rules.first(where: { $0.id == "eaapp-origin-stub-direct-start" }),
+              let lead = ea.lead, lead != ea.reason, let translated = AutoTuneState.deckRuleReason(ea.id),
+              let dock = rules.first(where: { $0.id == "dock-steam-client-lacks-interface-adapter" }),
+              let dockLead = dock.lead else { check("missing reason or lead fixture", false); return }
+
+        // An override can reuse the memory rule's lines under the EA rule's ID.
+        var candidate = offer
+        candidate.state.candidateRule = ea.id
+        candidate.reason = translated
+        for (kind, raw) in [("original", ea.reason), ("lead", lead), ("custom", "user note"), ("empty", "")] {
+            candidate.candidateReason = raw
+            for lang in ["zh-Hans", "en"] {
+                UserDefaults.standard.set(lang, forKey: language)
+                var expected = offer
+                expected.state.candidateRule = nil
+                expected.reason = lang == "zh-Hans" && raw == ea.reason ? translated : raw
+                for approved in [false, true] {
+                    if approved { AutoTuneAsk.approve(candidate.state, offer.windowsPath) }
+                    check("\(lang) \(kind) reason, approved=\(approved)",
+                          AutoTuneAsk.asks(candidate) == !approved
+                          && AutoTuneAsk.layer(candidate.state, offer.windowsPath) == (approved ? offer.state.layerLines : [])
+                          && AutoTuneAsk.message(candidate) == expected.message(waitingForApproval: !approved))
+                }
+                AutoTuneAsk.forget(offer.windowsPath)
+            }
+        }
+        var cached = AutoTuneState()
+        cached.known = dock.id
+        for (field, text) in [("lead", dockLead), ("reason", dock.reason)] {
+            let old = text.replacingOccurrences(of: "GLaDiOS", with: "iDeck")
+            check("cached Dock \(field) updates only original text",
+                  old != text && cached.deckCachedCopy(old) == text && cached.deckCachedCopy(old + "!") == old + "!")
+        }
+    }
+
     static func checkMemory(_ path: String, _ language: String) {
         let rules = AutoTune.rules(), signals = AutoTuneEngine.signals(rules)
         checkReasons(rules, path, language)
@@ -102,6 +139,7 @@ private func makeOffer(windowsPath: String, state: AutoTuneState, ask: Bool = fa
               !AutoTuneAsk.asks(offer) && AutoTuneAsk.layer(next, path) == lines && AutoTuneAsk.message(offer) == offer.message
               && offer.message.contains("The next start tries: " + lines.joined(separator: "; ")))
         AutoTuneAsk.forget(path)
+        checkReasonFields(rules, offer, language)
     }
 
     static func main() {

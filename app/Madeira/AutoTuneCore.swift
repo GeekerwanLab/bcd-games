@@ -4,6 +4,7 @@
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Portions copyright 2026 Taala2: the [prev-end] skip and the exits of a system32 program Wine could not start, from thebcd69/bcd-games pull request #64
 // Modified 2026-12-27 for GLaDiOS. Qualify built-in candidate actions while consent is pending.
+// Modified 2026-12-27 for GLaDiOS. Match candidate reasons separately from cached leads.
 //
 //  AutoTuneCore.swift
 //  Madeira
@@ -1898,24 +1899,24 @@ struct AutoTuneState: Codable, Equatable {
         return known.flatMap(Self.deckRuleReason) ?? deckCachedCopy(knownReason)
     }
 
-    // Match both ID and original text before localizing a candidate or updating
-    // an old cached message. A custom rule can reuse a built-in ID.
-    private static let originalMessages: [String: Set<String>] = {
-        var result: [String: Set<String>] = [:]
+    // An override can use a built-in lead as its own reason. Only cached
+    // guidance may match either field, so keep them distinct in one index.
+    private static let originalMessages: [String: (reason: String, lead: String?)] = {
+        var result: [String: (reason: String, lead: String?)] = [:]
         for rule in AutoTuneRules.load(builtIn: AutoTuneBuiltInRules.json, override: nil) {
-            result[rule.id, default: []].insert(rule.reason)
-            if let lead = rule.lead { result[rule.id, default: []].insert(lead) }
+            result[rule.id] = (rule.reason, rule.lead)
         }
         return result
     }()
     static func hasOriginalMessage(_ id: String, _ value: String) -> Bool {
-        originalMessages[id]?.contains(value) == true
+        originalMessages[id]?.reason == value
     }
 
     func deckCachedCopy(_ value: String?) -> String? {
         guard let value, let known else { return value }
         let updated = DeckProductText.guidance(value)
-        guard value != updated, Self.originalMessages[known]?.contains(updated) == true else { return value }
+        guard value != updated, let original = Self.originalMessages[known],
+              updated == original.reason || updated == original.lead else { return value }
         return updated
     }
     var deckKnownLead: String? {
