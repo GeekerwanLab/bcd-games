@@ -3,6 +3,8 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Portions copyright 2026 Taala2: the [prev-end] skip and the exits of a system32 program Wine could not start, from thebcd69/bcd-games pull request #64
+// Modified 2026-12-27 for GLaDiOS. Qualify built-in candidate actions while consent is pending.
+// Modified 2026-12-27 for GLaDiOS. Match candidate reasons separately from cached leads.
 //
 //  AutoTuneCore.swift
 //  Madeira
@@ -1755,6 +1757,12 @@ struct AutoTuneState: Codable, Equatable {
     /// The words that start the advice for a "known" failure: a crash BCD fixed in a build, or one no setting and no known build changes
     /// (Valve's copy protection refusing the game's program, an open bug of BCD's).
     static func deckRuleReason(_ id: String) -> String? {
+        deckRuleReason(id, pending: false)
+    }
+
+    static func deckRuleReason(_ id: String, pending: Bool) -> String? {
+        let next = pending ? "同意后将" : "下次将"
+        let nextRun = pending ? "同意后会" : "下次会"
         switch id {
         case "cpu-check-avx":
             return "游戏启动时提示需要 AVX。开启后，游戏可以检测到 AVX 和 AVX2 指令集。"
@@ -1773,63 +1781,63 @@ struct AutoTuneState: Codable, Equatable {
         case "protection-layer-after-vendor-server":
             return "游戏启动时发生访问冲突（0xC0000005）。日志中有服务地址查询记录，无法据此判断联网或授权是否失败。暂未找到适用的自动修复。"
         case "dbgcore-forward-optin":
-            return "游戏的崩溃报告程序需要 dbgcore.dll。下次将由 Wine 的 dbghelp.dll 处理报告，有助于排查原因，游戏仍可能崩溃。"
+            return "游戏的崩溃报告程序需要 dbgcore.dll。\(next)由 Wine 的 dbghelp.dll 处理报告，有助于排查原因，游戏仍可能崩溃。"
         case "unreal-wmfmedia-no-mfplay", "mfplay-dll-optin":
-            return "游戏的媒体播放器需要 mfplay.dll。下次将为这款游戏加载 Wine 自带的播放组件。"
+            return "游戏的媒体播放器需要 mfplay.dll。\(next)为这款游戏加载 Wine 自带的播放组件。"
         case "app-dll-shadow-vcruntime":
-            return "MSVCP140.dll 初始化失败，可能是两套 Visual C++ 运行库混用。下次将优先使用系统目录中的 vcruntime140.dll，保留游戏目录中的原文件。"
+            return "MSVCP140.dll 初始化失败，可能是两套 Visual C++ 运行库混用。\(next)优先使用系统目录中的 vcruntime140.dll，保留游戏目录中的原文件。"
         case "app-dll-shadow-msvcr100":
-            return "游戏的 Visual C++ 2010 运行库可能不匹配。下次将尝试一起使用 Wine 提供的 msvcr100.dll 和 msvcp100.dll。"
+            return "游戏的 Visual C++ 2010 运行库可能不匹配。\(next)尝试一起使用 Wine 提供的 msvcr100.dll 和 msvcp100.dll。"
         case "app-dll-shadow-msvcrt-x86":
-            return "游戏目录中的 msvcrt.dll 初始化失败。下次将尝试使用系统目录中的版本。"
+            return "游戏目录中的 msvcrt.dll 初始化失败。\(next)尝试使用系统目录中的版本。"
         case "vcrt-arm64-marker", "vcrt-arm64-marker-current", "vcrt-arm64-marker-newest":
             return "启动程序正在检查 ARM64 版 Visual C++ 运行库。此选项仅调整游戏启动时的版本登记信息，运行库文件保持不变。"
         case "loader-lock-protector-deadlock":
             return "加载程序库时有多个线程等待同一把锁。可导出包含线程调用栈的诊断日志，排查持锁线程正在等待什么。"
         case "pool-split-second-region-miss":
-            return "第二段代码区落在可用范围之外。下次启动会尝试重新分配，最多尝试三次。"
+            return "第二段代码区落在可用范围之外。\(pending ? "同意后会" : "下次启动会")尝试重新分配，最多尝试三次。"
         case "pool-split-exhausted":
-            return "加载期间 JIT 代码池已用满。下次将尝试分段分配，实际可用容量取决于启动时的地址布局。"
+            return "加载期间 JIT 代码池已用满。\(next)尝试分段分配，实际可用容量取决于启动时的地址布局。"
         case "x64-image-nocopy":
-            return "加载 x64 模块时 JIT 代码池已用满。下次将尝试直接使用兼容的模块，减少重复占用。"
+            return "加载 x64 模块时 JIT 代码池已用满。\(next)尝试直接使用兼容的模块，减少重复占用。"
         case "anon-store-self-modifying-stub-optin":
-            return "游戏更新代码后，转译缓存可能仍在使用旧版本。下次将尝试让相关缓存及时失效。"
+            return "游戏更新代码后，转译缓存可能仍在使用旧版本。\(next)尝试让相关缓存及时失效。"
         case "chromium-browser-version-dir":
             return "浏览器依赖版本目录中的 DLL，当前无法从该目录加载所需组件。"
         case "chromium-v8-flags-freeze-writecopy":
-            return "启动器内置浏览器在初始化脚本引擎时，读取到的内存页属性与预期不符。下次将尝试兼容该属性。"
+            return "启动器内置浏览器在初始化脚本引擎时，读取到的内存页属性与预期不符。\(next)尝试兼容该属性。"
         case "chromium-top-window-reserve":
-            return "内置浏览器请求连续 64 GB 虚拟地址，当前没有足够大的连续区域。下次将尝试较小的预留范围。"
+            return "内置浏览器请求连续 64 GB 虚拟地址，当前没有足够大的连续区域。\(next)尝试较小的预留范围。"
         case "chromium-soft-pool-arena-collision":
             return "内置浏览器申请的连续虚拟地址与现有映射冲突，导致启动中断。"
         case "chromium-pool-reserve-half":
-            return "内置浏览器仍无法预留连续 16 GB 虚拟地址。下次将尝试缩小预留范围。"
+            return "内置浏览器仍无法预留连续 16 GB 虚拟地址。\(next)尝试缩小预留范围。"
         case "chromium-small-map-reserve":
             return "当前安装可用的连续虚拟地址不足，内置浏览器无法启动。请检查安装自检中的地址空间权限。"
         case "eaapp-steam-launcher-rstrtmgr":
-            return "Steam 启动的 EA 助手需要 Windows 重启管理器。下次会加载 Wine 的 RstrtMgr.dll。"
+            return "Steam 启动的 EA 助手需要 Windows 重启管理器。\(nextRun)加载 Wine 的 RstrtMgr.dll。"
         case "ealauncher-origin-rstrtmgr":
-            return "Origin 启动链接需要 Windows 重启管理器。下次会加载 Wine 的 RstrtMgr.dll。"
+            return "Origin 启动链接需要 Windows 重启管理器。\(nextRun)加载 Wine 的 RstrtMgr.dll。"
         case "eaapp-steam-launcher-no-scm":
-            return "EA 后台服务需要 Windows 服务管理器。下次会在启动游戏前启动 Wine 的服务管理器。"
+            return "EA 后台服务需要 Windows 服务管理器。\(nextRun)在启动游戏前启动 Wine 的服务管理器。"
         case "eaapp-origin-stub-direct-start":
             return "EA 启动助手无法直接打开游戏。请在启动方式中选择通过 Steam 启动。"
         case "ea-launcher-handoff-helper-ended-session":
             return "游戏将启动请求交给 EA 助手后，会话提前结束。新版会留出时间等待助手处理。"
         case "eaapp-background-service-msi-dll":
-            return "EA 后台服务需要 Windows Installer 和重启管理器。下次会同时加载 Wine 的 msi.dll、RstrtMgr.dll 和配套组件。"
+            return "EA 后台服务需要 Windows Installer 和重启管理器。\(nextRun)同时加载 Wine 的 msi.dll、RstrtMgr.dll 和配套组件。"
         case "eaapp-desktop-libcef-dxva2":
-            return "EA app 的内置浏览器需要 dxva2.dll。下次会同时加载它和 EA 后台服务所需的组件。"
+            return "EA app 的内置浏览器需要 dxva2.dll。\(nextRun)同时加载它和 EA 后台服务所需的组件。"
         case "eaapp-desktop-cef-pools":
-            return "EA app 内置浏览器的虚拟地址区域发生重叠。下次会尝试为每个内存池单独预留地址。"
+            return "EA app 内置浏览器的虚拟地址区域发生重叠。\(nextRun)尝试为每个内存池单独预留地址。"
         case "eaapp-installer-locale":
-            return "EA 安装程序在当前语言环境下退出。下次会尝试使用英语环境。"
+            return "EA 安装程序在当前语言环境下退出。\(nextRun)尝试使用英语环境。"
         case "eaapp-installer-msi-pipe-answer-lost":
-            return "安装 EA app 时未收到 Windows Installer 的回复。下次会尝试保留等待处理的回复。"
+            return "安装 EA app 时未收到 Windows Installer 的回复。\(nextRun)尝试保留等待处理的回复。"
         case "ea-launcher-jit-pool-exhausted-with-single-region":
             return "EA app 加载图形组件时用满了 JIT 代码池。分段分配可能有帮助，浏览器还需要独立的虚拟地址范围。"
         case "ea-launcher-jit-pool-exhausted-after-split-miss":
-            return "第二段地址不可用，EA app 用满了剩余的 JIT 代码池。下次会尝试重新分配第二段。"
+            return "第二段地址不可用，EA app 用满了剩余的 JIT 代码池。\(nextRun)尝试重新分配第二段。"
         case "ea-desktop-later-browser-reservations-refused":
             return "EA app 的内置浏览器未能预留后续的虚拟地址区域，游戏尚未启动。"
         case "ea-desktop-soft-pool-base-collision":
@@ -1891,20 +1899,24 @@ struct AutoTuneState: Codable, Equatable {
         return known.flatMap(Self.deckRuleReason) ?? deckCachedCopy(knownReason)
     }
 
-    // Load this index only for old, unbranded cached messages. A person's
-    // own auto-tune rule can also contain the old name, even under a known ID.
-    private static let originalMessages: [String: Set<String>] = {
-        var result: [String: Set<String>] = [:]
+    // An override can use a built-in lead as its own reason. Only cached
+    // guidance may match either field, so keep them distinct in one index.
+    private static let originalMessages: [String: (reason: String, lead: String?)] = {
+        var result: [String: (reason: String, lead: String?)] = [:]
         for rule in AutoTuneRules.load(builtIn: AutoTuneBuiltInRules.json, override: nil) {
-            result[rule.id, default: []].insert(rule.reason)
-            if let lead = rule.lead { result[rule.id, default: []].insert(lead) }
+            result[rule.id] = (rule.reason, rule.lead)
         }
         return result
     }()
+    static func hasOriginalMessage(_ id: String, _ value: String) -> Bool {
+        originalMessages[id]?.reason == value
+    }
+
     func deckCachedCopy(_ value: String?) -> String? {
         guard let value, let known else { return value }
         let updated = DeckProductText.guidance(value)
-        guard value != updated, Self.originalMessages[known]?.contains(updated) == true else { return value }
+        guard value != updated, let original = Self.originalMessages[known],
+              updated == original.reason || updated == original.lead else { return value }
         return updated
     }
     var deckKnownLead: String? {
