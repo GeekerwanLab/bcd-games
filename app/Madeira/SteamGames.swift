@@ -511,12 +511,14 @@ enum SteamDirectStart {
             var branches: [Int: String] = [:]
             for game in found where SteamInstallPaths.isManaged(library: game.library) && game.installed {
                 let steamApps = drive.appendingPathComponent(game.library, isDirectory: true)
-                if let build = SteamInstallFiles.buildID(appID: game.id, steamApps: steamApps) {
+                // GLaDiOS 2026-12-27: keep all four fields from the same copy of the record.
+                let snapshot = SteamInstallFiles.Snapshot(appID: game.id, steamApps: steamApps)
+                if let build = snapshot.buildID {
                     builds[game.id] = build
                 }
-                languages[game.id] = SteamInstallFiles.language(appID: game.id, steamApps: steamApps)
-                depots[game.id] = SteamInstallFiles.depots(appID: game.id, steamApps: steamApps)
-                branches[game.id] = SteamInstallFiles.betaKey(appID: game.id, steamApps: steamApps)
+                languages[game.id] = snapshot.language
+                depots[game.id] = snapshot.depots
+                branches[game.id] = snapshot.betaKey
             }
             let recorded = builds, recordedLanguages = languages, recordedDepots = depots
             let recordedBranches = branches
