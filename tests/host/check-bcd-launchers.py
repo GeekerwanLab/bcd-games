@@ -2,18 +2,19 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS to cover Gecko startup, progress, cancellation and current launcher wiring.
 """PC launchers in BCD's Library (Battle.net, EA app) and Wine Gecko for their installers
 (app/Madeira/BCDLaunchers.swift, BCDLauncherView.swift, BCDLauncherDownload.swift, BCDLaunchersLive.swift,
 BCDGecko.swift, BCDGeckoSection.swift; docs/BCD-UI-ARCHITECTURE.md).
 
 Source checks:
-  - BCD's licence header on every new file; the screens and models name no engine type; the live engine is in
+  - BCD's licence header and any preceding GLaDiOS notice; the screens and models name no engine type; the live engine is in
     tools/ui-preview.py's ENGINE_BOUND; the Xcode project builds all six app files; the preview has a sample;
-  - a launcher starts as the session's first program, never through explorer.exe or a Wine desktop: the live
-    engine sets no launch mode, no services batch and no explorer arguments; each launcher's session lines are
+  - a launcher defaults to a Wine desktop with services first. The live engine leaves explorer arguments
+    to LibraryEntry and preserves custom launch options. Each launcher's session lines are
     in its table entry (BCDLauncherSpec.commonSessionConfig: the GDI table and msiexec in system32);
   - the installer's run is not added to the library (ContentView hands LibraryModel.begin `remember: false`),
-    the Library has one chip per launcher and Settings has the HTML engine section;
+    both BCD library layouts and GLaDiOS's tools menu show the selected launcher, and Settings has the HTML engine section;
   - ContentView exports Wine Gecko's cache folder through BCDGeckoFiles only;
   - CI runs this check.
 Behaviour (swiftc on the host; --require-swift makes its absence a failure), BCDLaunchers.swift,
@@ -22,8 +23,8 @@ BCDLauncherDownload.swift and BCDGecko.swift compiled with a driver:
     unique, and the address check refuses http, another host, a look-alike host, a port and a user name;
   - "installed" detection in a temporary drive_c: found, found with another spelling of the folders (as spelled
     on disk), a folder of that name is no program, a link out of drive_c is none, the first choice wins;
-  - the session start: the installer's and the launcher's C:\\ paths, no arguments but Battle.net's Chromium switches, no Wine desktop, no services
-    batch, the launcher's config block (merged, rewritten, a player's own key kept);
+  - the session start: the installer's and the launcher's C:\\ paths, Battle.net's Chromium switches, the Wine desktop,
+    services and the launcher's config block (merged, rewritten, a player's own key kept);
   - the installer's header is looked at (x86 and x64 programs, signed or not; an error page and a truncated file
     are not programs);
   - the download, served from a URLProtocol: the redirect to the same host is followed; another host, a
@@ -36,7 +37,8 @@ BCDLauncherDownload.swift and BCDGecko.swift compiled with a driver:
     equal its GECKO_SHA per architecture (when that source is there: wine/ in this checkout, BCD_WINE_SRC, or
     ~/madeira-bcd/wine), the files sit at <cache>/wine/<file> as addons.c builds the path, XDG_CACHE_HOME is
     exported only when both files are there at their pinned size, the download is checked against the pinned SHA-256
-    and size (a wrong one leaves no file), a refused redirect leaves none, Remove deletes them.
+    and size (a wrong one leaves no file), a refused redirect leaves none, Remove deletes them. Progress is
+    throttled only for the page, late updates cannot go backwards or revive a finished download, Cancel permits retry.
 
   check-bcd-launchers.py [--require-swift]
 """
@@ -55,6 +57,9 @@ PREVIEW = R / "app/BCDPreview"
 HEADER = ["// SPDX-License-Identifier: GPL-3.0-only",
           "// Copyright 2026 thebcd69 (BCD)",
           "// BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md."]
+NOTICE = "// Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below."
+PREFIXES = {"BCDLauncherView.swift": [NOTICE], "BCDLaunchersLive.swift": [NOTICE],
+            "BCDGeckoSection.swift": ["// Modified for GLaDiOS: application display text only."]}
 ENGINE = ["LibraryModel", "LibraryEntry", "LibraryController", "LibraryPrefs", "MadeiraConfig", "GameProfile", "LogStore", "ContentView",
           "BCDLiveStore", "BCDLiveID", "BCDLaunchersLive", "wine_process_is_running", "wineserver_is_running", "StikJITHelper",
           "WineProcessBridge", "MadeiraDock", "SteamOwnedLibrary"]
@@ -80,8 +85,15 @@ def code(text):
 
 
 def bare(text):
-    """The code with its string literals emptied: words in quotes are text, not types."""
-    return re.sub(r'"(?:[^"\\]|\\.)*"', '""', code(text))
+    """Ignore comments and literal text in source-level wiring checks."""
+    return re.sub(r'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:[^"\\\n]|\\.)*"',
+                  lambda m: '""' if m[0].startswith('"') else '', text, flags=re.S)
+
+
+def body(source, declaration):
+    """Bound a check to one Swift declaration using its matching indentation."""
+    match = re.search(r"^( *)" + re.escape(declaration) + r" *\{\n(.*?)^\1\} *$", source, re.M | re.S)
+    return match[2] if match else ""
 
 
 def read(p):
@@ -93,7 +105,8 @@ sample = read(PREVIEW / "BCDLauncherSample.swift")
 
 # ---- files, headers, project ----------------------------------------------------------------------
 for n, t in list(files.items()) + [("BCDLauncherSample.swift", sample)]:
-    check(t.split("\n")[:3] == HEADER, f"{n} starts with BCD's licence header")
+    expected = PREFIXES.get(n, []) + HEADER
+    check(t.startswith("\n".join(expected) + "\n"), f"{n}: exact modification notice and BCD licence header")
 for n in UI_FILES:
     named = sorted({e for e in ENGINE if re.search(r"\b" + e + r"\b", bare(files[n]))})
     check(not named, f"{n} names no engine type", named)
@@ -177,15 +190,49 @@ check("var programSessionConfig: [String] { sessionConfig + launcherOnlyConfig }
       and "sessionConfig: spec.programSessionConfig," in launchers   # round 625: the demand-start list follows
       and "BCDLauncherStart(windowsPath: spec.installerWindowsPath, arguments: spec.installerArguments, sessionConfig: spec.sessionConfig + spec.installerOnlyConfig," in launchers,
       "the program's start takes sessionConfig + launcherOnlyConfig, the installer's start sessionConfig + installerOnlyConfig (round 625)")
-content = read(APP / "ContentView.swift")
-check("library.begin(entry, remember: !BCDLaunchersLive.isSetup(entry))" in content,
-      "an installer's run is not remembered in the library (ContentView.startLibraryEntry)")
+installer = body(live, "func startInstaller(_ spec: BCDLauncherSpec)")
+setup = body(live, "static func isSetup(_ entry: LibraryEntry) -> Bool")
+check("id: UUID(uuidString: spec.setupEntryID)!" in installer
+      and "BCDLauncherSpec.all.contains { $0.setupEntryID.caseInsensitiveCompare(entry.id.uuidString) == .orderedSame }" in setup,
+      "the installer's temporary ID is the one recognized as setup")
+content = bare(content_view)
+start = body(content, "private func startLibraryEntry(_ entry: LibraryEntry)")
+prepared = body(content, "private func startPreparedLibraryEntry(_ prepared: LibraryEntry)")
+check("startPreparedLibraryEntry(ready)" in start and "library.begin(" not in start and "let savedEntry = entry" in prepared
+      and prepared.count("library.begin(") == 1
+      and "library.begin(savedEntry, remember: !BCDLaunchersLive.isSetup(savedEntry))" in prepared,
+      "the prepared launch remembers the saved entry only for a non-installer")
 check("BCDGeckoFiles.exportEnvironment()" in content and content.count("exportEnvironment") == 1, "ContentView exports Gecko's cache folder through BCDGeckoFiles, once")
-store = read(APP / "BCDLiveStore.swift")
-check("func startLauncherEntry(_ entry: LibraryEntry, game: String)" in store and "launch(entry)" in store, "BCDLiveStore hands a launcher's entry to the connected Play")
-lib = read(APP / "BCDLibraryView.swift")
-check("case all, installed, store(BCDStoreFront), launcher(String)" in lib and "BCDLauncherSpec.shown.map { .launcher($0.id) }" in lib
-      and "BCDLauncherPanel(spec: launcher)" in lib, "the Library has one chip per shown launcher and shows its card")
+# Counting published states alone cannot detect a discarded task for every 64 KiB.
+gecko_progress = bare(files["BCDGecko.swift"]).partition("try await fetch(")[2]
+check(0 <= gecko_progress.find("progress(") < gecko_progress.find(".accept(") < gecko_progress.find("Task {"),
+      "Gecko forwards every report and filters page updates before scheduling a task")
+store = bare(read(APP / "BCDLiveStore.swift"))
+check("launch(entry)" in body(store, "func startLauncherEntry(_ entry: LibraryEntry, game: String)"),
+      "BCDLiveStore hands a launcher's entry to the connected Play")
+lib = bare(read(APP / "BCDLibraryView.swift"))
+filters = body(lib, "enum BCDLibraryFilter: Identifiable, Hashable, CaseIterable")
+check(re.search(r"^ +case all, installed, (?:\w+, )*store\(BCDStoreFront\), launcher\(String\) *$", filters, re.M)
+      and "BCDLauncherSpec.shown.map { .launcher($0.id) }" in body(filters, "static var allCases: [BCDLibraryFilter]"),
+      "the Library adds one chip per shown launcher after the store filters")
+for name in ("BCDLibraryView", "BCDDuoLibraryView"):
+    view = body(lib, f"struct {name}: View")
+    launcher = body(view, "private var launcher: BCDLauncherSpec?")
+    check("if case .launcher(let id) = filter { return BCDLauncherSpec.spec(id) }" in launcher
+          and "if let launcher { BCDLauncherPanel(spec: launcher) }" in body(view, "var body: some View"),
+          f"{name} shows the selected launcher's card")
+deck = bare(read(R / "app/GLaDiOS/App/Views/DeckLibrary.swift"))
+library = body(deck, "struct DeckLibrary: View")
+extras = body(library, "private var extras:[Command]")
+menu = body(library, "private var menuSheet: some View")
+screen = body(library, "var body: some View")
+sheet = body(deck, "private struct DeckLauncherSheet: View")
+check("if BCDLauncherModel.shared.available {" in extras and "for app in BCDLauncherSpec.shown {" in extras
+      and 'items.append(.init(""+app.id,app.title,"") {launcher=app})' in extras
+      and "more=extras" in menu and "commandRows(more)" in menu and "{ menuSheet }" in screen
+      and ".sheet(item:$launcher) { spec in DeckLauncherSheet(spec:spec) }" in screen
+      and "BCDLauncherPanel(spec:spec,model:model)" in sheet,
+      "GLaDiOS's library tools offer each shown launcher and open its card")
 # Build 600 (the owner, 2026-10-24): the public release hides Battle.net and the EA app completely, with no setting to bring them back;
 # the next local build sets hiddenInThisBuild back to false. Either way the chips read `shown` and the library's tiles `hidesEntry`.
 launchers_src = files["BCDLaunchers.swift"]
@@ -237,6 +284,7 @@ else:
     print("SKIP: dlls/appwiz.cpl/addons.c is not in this checkout (wine/ not checked out; BCD_WINE_SRC names another copy): Gecko's pins are compared when it is")
 
 DRIVER = r'''
+import Combine
 import CryptoKit
 import Foundation
 
@@ -268,6 +316,10 @@ final class Mock: URLProtocol {
         if fields["Content-Length"] == nil { fields["Content-Length"] = String(body.count) }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: fields)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if headers["X-Mock-Pause"] == "half" {
+            client?.urlProtocol(self, didLoad: body.prefix(body.count / 2))
+            return  // leave the request in flight until Cancel
+        }
         client?.urlProtocol(self, didLoad: body)
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -598,11 +650,62 @@ func touch(_ url: URL, _ data: Data = Data("x".utf8)) {
         exported = [:]
         check(BCDGeckoFiles.exportEnvironment(root: root, set: { exported[$0] = $1 }) == nil && exported.isEmpty, "Gecko: one file missing, nothing is exported")
 
+        // Replay the delegate's 64 KiB reports, then deliver the page updates out of order.
+        let gate = BCDGeckoProgressBox()
+        let chunk: Int64 = 64 << 10
+        let queued = (1...16).map { Int64($0) * chunk }.filter(gate.accept)
+        check(queued == [1, 5, 9, 13].map { Int64($0) * chunk }, "Gecko: 16 reports schedule four page updates")
+        check(gate.shouldPublish(5 * chunk) && !gate.shouldPublish(chunk) && !gate.shouldPublish(5 * chunk)
+              && gate.shouldPublish(9 * chunk), "Gecko: a delayed or duplicate update cannot reverse progress")
+        gate.finish()
+        check(!gate.shouldPublish(13 * chunk) && BCDGeckoProgressBox().shouldPublish(chunk),
+              "Gecko: a finished package ignores pending updates and a new one starts fresh")
+
         // the model, with small stand-in packages served by the mock
         let bodyA = Data((0..<5000).map { UInt8($0 % 251) }), bodyB = Data((0..<7000).map { UInt8($0 % 241) })
         let small = [BCDGeckoPin.Package(arch: "x86", file: "wine-gecko-test-x86.msi", url: URL(string: "https://dl.winehq.org/wine/wine-gecko/test/a.msi")!, sha256: sha(bodyA), bytes: Int64(bodyA.count)),
                      BCDGeckoPin.Package(arch: "x86_64", file: "wine-gecko-test-x86_64.msi", url: URL(string: "https://dl.winehq.org/wine/wine-gecko/test/b.msi")!, sha256: sha(bodyB), bytes: Int64(bodyB.count))]
-        Mock.routes["dl.winehq.org/wine/wine-gecko/test/a.msi"] = (200, bodyA, [:])
+        let routeA = "dl.winehq.org/wine/wine-gecko/test/a.msi"
+        // Keep the response finite on the old implementation, where Cancel before startup could be lost.
+        Mock.routes[routeA] = (503, Data(), [:])
+        let settingsRoot = tempFolder("gecko-settings")
+        defer { try? FileManager.default.removeItem(at: settingsRoot) }
+        let settings = BCDGeckoModel(root: settingsRoot, packages: [small[0]])
+        settings.configuration = Mock.configuration()
+        var errors: [String] = []
+        let observation = settings.$lastError.compactMap { $0 }.sink { errors.append($0) }
+        defer { observation.cancel() }
+        let requests = Mock.seen.count
+        settings.install()
+        check(settings.busy, "Gecko model: Settings reserves the download before returning")
+        settings.cancel()
+        do { try await settings.ensure(); check(false, "Gecko model: an early cancellation reaches the joiner") }
+        catch { check((error as? BCDLauncherError) == .cancelled, "Gecko model: joining does not restart a cancelled task") }
+        check(!settings.busy && settings.state == .missing && Mock.seen.count == requests,
+              "Gecko model: immediate cancellation finishes without a request")
+        errors.removeAll()
+        settings.install()
+        settings.install()
+        let expected = BCDLauncherError.http(503, company: "WineHQ")
+        do { try await settings.ensure(); check(false, "Gecko model: a shared failure reaches the joiner") }
+        catch { check((error as? BCDLauncherError) == expected, "Gecko model: the original download error reaches the joiner") }
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        check(!settings.busy && settings.state == .missing && errors == [expected.errorDescription!] && Mock.seen.count == requests + 1,
+              "Gecko model: two Settings actions in one turn produce one request and one error")
+        Mock.routes[routeA] = (200, bodyA, [:])
+        let cached = BCDGeckoFiles.cacheFolder(settingsRoot).appendingPathComponent("marker")
+        touch(cached)
+        settings.install()
+        settings.remove()
+        check(settings.busy && FileManager.default.fileExists(atPath: cached.path),
+              "Gecko model: retry prevents immediate removal")
+        let joined = Reported()
+        do { try await settings.ensure { joined.add($0, $1) } }
+        catch { check(false, "Gecko model: the retry worked", "\(error)") }
+        check(settings.isReady && !settings.busy && settings.lastError == nil && joined.values.last?.0 == Int64(bodyA.count),
+              "Gecko model: a retry reports progress to an immediate joiner")
+
+        Mock.routes[routeA] = (200, bodyA, ["X-Mock-Pause": "half"])
         Mock.routes["dl.winehq.org/wine/wine-gecko/test/b.msi"] = (200, bodyB, [:])
         let root2 = tempFolder("gecko2")
         let gecko = BCDGeckoModel(root: root2, packages: small)
@@ -610,12 +713,24 @@ func touch(_ url: URL, _ data: Data = Data("x".utf8)) {
         gecko.log = { geckoLog.append($0) }
         gecko.configuration = Mock.configuration()
         check(gecko.state == .missing && !gecko.isReady, "Gecko model: nothing downloaded at first")
+        do {
+            try await gecko.ensure { _, _ in Task { @MainActor in gecko.cancel() } }
+            check(false, "Gecko model: Cancel interrupts a partial download")
+        } catch {
+            check((error as? BCDLauncherError) == .cancelled && !gecko.busy && gecko.state == .missing
+                  && !FileManager.default.fileExists(atPath: BCDGeckoFiles.file(root2, small[0]).path + ".part"),
+                  "Gecko model: Cancel returns to missing without a partial file", "\(error)")
+        }
+        Mock.routes[routeA] = (200, bodyA, [:])
         var reported: [(Int64, Int64)] = []
         let box = Reported()
         do { try await gecko.ensure(progress: { box.add($0, $1) }); reported = box.values } catch { check(false, "Gecko model: the download worked", "\(error)") }
         check(gecko.isReady && gecko.state == .installed && (try? Data(contentsOf: BCDGeckoFiles.file(root2, small[0]))) == bodyA
               && (try? Data(contentsOf: BCDGeckoFiles.file(root2, small[1]))) == bodyB, "Gecko model: both files are downloaded and kept")
         check(reported.last?.0 == Int64(bodyA.count + bodyB.count) && reported.last?.1 == Int64(bodyA.count + bodyB.count), "Gecko model: progress runs to the sum of both files", "\(reported.last ?? (0, 0))")
+        let total = small[0].bytes + small[1].bytes
+        check(reported.map(\.0) == [small[0].bytes, total, total] && reported.allSatisfy { $0.1 == total },
+              "Gecko model: retry forwards both packages' progress and the final report", "\(reported)")
         check(geckoLog.allSatisfy { !$0.contains("?") && !$0.contains("/wine/wine-gecko/") }, "Gecko model: the log names hosts and sizes only", geckoLog.joined(separator: " | "))
         let before = Mock.seen.count
         try? await gecko.ensure()
@@ -656,7 +771,7 @@ with tempfile.TemporaryDirectory(prefix="bcd-launchers-") as tmp:
     tmp = Path(tmp)
     (tmp / "driver.swift").write_text(DRIVER)
     sources = [str(APP / n) for n in ("BCDLaunchers.swift", "BCDLauncherDownload.swift", "BCDGecko.swift")]
-    build = subprocess.run([SWIFTC, "-parse-as-library", "-swift-version", "5", "-o", str(tmp / "driver"), *sources, str(tmp / "driver.swift")],
+    build = subprocess.run([SWIFTC, "-j", "2", "-parse-as-library", "-swift-version", "5", "-o", str(tmp / "driver"), *sources, str(tmp / "driver.swift")],
                            capture_output=True, text=True)
     check(build.returncode == 0, "the launcher and Gecko files compile on the host with the driver", build.stderr[-4000:])
     if build.returncode == 0:

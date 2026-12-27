@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Process queued plans off the main actor.
 
 import Combine
 import Foundation
@@ -95,6 +96,7 @@ enum BCDContentLog {
     private var stepBack = Set<BCDContentKey>()
     private var cancelling = Set<BCDContentKey>()
     private var drivers: [String: BCDContentDriver] = [:]
+    private let planFiles = PlanFiles()
     private var inSession = false
     private var timer: Timer?
     let folder: URL
@@ -237,7 +239,9 @@ enum BCDContentLog {
         let keys = held.filter { $0.value == reason }.map(\.key).sorted { $0.description < $1.description }
         for key in keys {
             held[key] = nil
-            if let title = jobs[key]?.title { enqueue(key, title: title) }
+            // A hold can end while plan I/O is still unwinding. enqueue would ignore the active key.
+            if active?.key == key { stepBack.insert(key) }
+            else if let title = jobs[key]?.title { enqueue(key, title: title) }
         }
         if !keys.isEmpty { BCDContentLog.write("[content] resumed count=\(keys.count)") }
     }
@@ -277,22 +281,22 @@ enum BCDContentLog {
         var outcome = Outcome.paused
         let jobFolder = self.jobFolder(key)
         do {
-            let stored = loadPlan(key)
+            let stored = try await planFiles.load(key, in: jobFolder)
+            try Task.checkCancellation()
             let plan = try await driver.plan(for: key, stored: stored)
             try Task.checkCancellation()
             let root = driver.root(for: key)
             guard let stage = stage(key, root: root) else { throw BCDContentError.driveUnavailable(root.drive) }
             if stored?.identity != plan.identity {
-                // A new plan: nothing staged or journaled before belongs to it.
-                try? FileManager.default.removeItem(at: stage)
-                try? FileManager.default.removeItem(at: jobFolder)
-                try savePlan(plan, key)
+                try await planFiles.replace(with: plan, in: jobFolder, stage: stage)
+                try Task.checkCancellation()
             }
             let source = try await driver.source(for: plan)
+            try Task.checkCancellation()
             BCDContentLog.write("[content] plan \(key) files=\(plan.files.count) chunks=\(plan.chunks.count) " +
                                 "download=\(plan.downloadBytes) install=\(plan.totalBytes) resumed=\(stored?.identity == plan.identity ? 1 : 0)")
             try await BCDContentEngine.download(plan, stage: stage, jobFolder: jobFolder, source: source,
-                                                options: driver.options(for: plan)) { progress in
+                                                options: driver.options(for: plan)) { [weak self] progress in
                 Task { @MainActor [weak self] in self?.update(key, progress) }
             }
             try Task.checkCancellation()
@@ -304,7 +308,7 @@ enum BCDContentLog {
             BCDContentLog.write("[content] finished \(key)")
         } catch {
             if error is CancellationError || Task.isCancelled {
-                if stepBack.remove(key) != nil, jobs[key] != nil {
+                if stepBack.contains(key), held[key] == nil, jobs[key] != nil {
                     jobs[key]?.state = .queued
                     order.insert(key, at: 0)
                 } else {
@@ -318,6 +322,7 @@ enum BCDContentLog {
                 BCDContentLog.write("[content] failed \(key) reason=\(Self.reason(error))")
             }
         }
+        stepBack.remove(key)
         active = nil
         save()
         background?.jobEnded(title: jobs[key]?.title ?? driver.storeTitle, store: driver.storeTitle, outcome: outcome,
@@ -366,15 +371,31 @@ enum BCDContentLog {
     }
 
     func loadPlan(_ key: BCDContentKey) -> BCDContentPlan? {
-        let url = jobFolder(key).appendingPathComponent("plan.json")
-        guard let data = try? Data(contentsOf: url), let plan = try? JSONDecoder().decode(BCDContentPlan.self, from: data),
-              plan.key == key, (try? plan.validate()) != nil else { return nil }
-        return plan
+        PlanFiles.read(key, in: jobFolder(key))
     }
 
-    private func savePlan(_ plan: BCDContentPlan, _ key: BCDContentKey) throws {
-        let folder = jobFolder(key)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try JSONEncoder().encode(plan).write(to: folder.appendingPathComponent("plan.json"), options: .atomic)
+    /// Keep large plans off the main actor. Cancellation cleanup waits for the running job,
+    /// so finish a replacement once started, without suspending between removal and the write.
+    private actor PlanFiles {
+        static func read(_ key: BCDContentKey, in folder: URL) -> BCDContentPlan? {
+            let url = folder.appendingPathComponent("plan.json")
+            guard let data = try? Data(contentsOf: url), let plan = try? JSONDecoder().decode(BCDContentPlan.self, from: data),
+                  plan.key == key, (try? plan.validate()) != nil else { return nil }
+            return plan
+        }
+
+        func load(_ key: BCDContentKey, in folder: URL) throws -> BCDContentPlan? {
+            try Task.checkCancellation()
+            return Self.read(key, in: folder)
+        }
+
+        func replace(with plan: BCDContentPlan, in folder: URL, stage: URL) throws {
+            try Task.checkCancellation()
+            // A new plan: nothing staged or journaled before belongs to it.
+            try? FileManager.default.removeItem(at: stage)
+            try? FileManager.default.removeItem(at: folder)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(plan).write(to: folder.appendingPathComponent("plan.json"), options: .atomic)
+        }
     }
 }

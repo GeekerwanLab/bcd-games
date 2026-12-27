@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS. Exercise plan I/O and cancellation on the host.
 """BCD's store-neutral content engine (app/Madeira/BCDContent/; docs/GOG.md).
 
 Never contacts a store: the content is synthetic, served by a local HTTP server built here.
 
 Source checks (every host):
-  - BCD's licence header, exactly, on every engine file; each is built by the Xcode project
+  - BCD's exact licence header and any preceding GLaDiOS notice; each engine file is built by the Xcode project
     with an ID from the content range (A1000C00-A1000C3F / A2000C00-A2000C3F);
   - the engine files are Foundation-only, except the background task and the sign-in sheet;
   - background continuation: its own "<bundle>.download.stores" task under Info.plist's
@@ -31,7 +32,8 @@ one and one that refuses addresses until they are renewed:
   - a dropped connection continues with a Range request; refused addresses are renewed once;
   - whole-file checks: a file that keeps failing its check fails the job after one refetch;
   - the queue: a job to the end, a game session pausing and resuming it, waiting for another
-    downloader, cancel removing staged files and journal, pause kept across a restart;
+    downloader, cancel removing staged files and journal, pause kept across a restart,
+    pausing and cancelling during plan I/O, resuming valid plans and replacing corrupt ones;
   - memory: a 32 MiB download in 8 MiB chunks raises the process's peak memory by far less
     than one chunk per stream.
 
@@ -80,6 +82,9 @@ def code(text):
 HEADER = ("// SPDX-License-Identifier: GPL-3.0-only\n"
           "// Copyright 2026 thebcd69 (BCD)\n"
           "// BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.\n")
+NOTICE = "// Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.\n"
+PREFIXES = {"BCDContentPlan.swift": "// Modified for GLaDiOS: application display text only.\n",
+            "BCDContentCodec.swift": NOTICE, "BCDContentSecrets.swift": NOTICE, "BCDContentBackground.swift": NOTICE}
 FILES = ["BCDContentPlan.swift", "BCDContentCodec.swift", "BCDContentJournal.swift", "BCDContentFetch.swift",
          "BCDContentEngine.swift", "BCDContentQueue.swift", "BCDContentSecrets.swift", "BCDContentBackground.swift",
          "BCDWebSignIn.swift"]
@@ -92,7 +97,7 @@ present = sorted(p.name for p in CONTENT.glob("*.swift"))
 check(present == sorted(FILES), "app/Madeira/BCDContent holds exactly the engine's files", str(present))
 for name in FILES:
     text = (CONTENT / name).read_text()
-    check(text.startswith(HEADER), f"{name}: BCD's licence header, exactly")
+    check(text.startswith(PREFIXES.get(name, "") + HEADER), f"{name}: exact modification notice and BCD licence header")
     build = re.findall(r"(A1000C[0-3][0-9A-F]) /\* BCDContent/" + re.escape(name) + r" in Sources \*/ = \{isa = PBXBuildFile; fileRef = (A2000C[0-3][0-9A-F])", pbx)
     ref = re.findall(r"(A2000C[0-3][0-9A-F]) /\* " + re.escape(name) + r' \*/ = \{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BCDContent/' + re.escape(name) + '"', pbx)
     ok = len(build) == 1 and len(ref) == 1 and build[0][1] == ref[0] \
@@ -331,6 +336,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 # ---- the Swift harness ----------------------------------------------------------------------
 HARNESS = r'''
+import CryptoKit
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -761,13 +767,19 @@ func memory(_ fx: Fixture) async {
     let root: BCDInstallRoot
     var finished: [String] = []
     var cancelledKeys: [String] = []
+    var storedIdentities: [String?] = []
+    var onSource: (() throws -> Void)?
     init(root: BCDInstallRoot) { self.root = root }
     func blocker(_ key: BCDContentKey) -> String? { nil }
     func plan(for key: BCDContentKey, stored: BCDContentPlan?) async throws -> BCDContentPlan {
+        storedIdentities.append(stored?.identity)
         if let stored, stored.identity == plans[key.id]?.identity { return stored }
         return plans[key.id]!
     }
-    func source(for plan: BCDContentPlan) async throws -> BCDChunkSource { sources[plan.key.id]! }
+    func source(for plan: BCDContentPlan) async throws -> BCDChunkSource {
+        try onSource?()
+        return sources[plan.key.id]!
+    }
     func root(for key: BCDContentKey) -> BCDInstallRoot { root }
     func options(for plan: BCDContentPlan) -> BCDContentOptions {
         var o = BCDContentOptions(); o.backoff = 0; o.streams = 1; o.durableSeconds = 0; return o
@@ -788,6 +800,104 @@ final class Flag: @unchecked Sendable { var on = false }
         try? await Task.sleep(nanoseconds: 20_000_000)
     }
     return true
+}
+
+@MainActor func queuePlans(_ fx: Fixture, root: BCDInstallRoot) async throws {
+    let queue = BCDContentQueue(folder: folder(fx, "queue/plans"))
+    let driver = FakeDriver(root: root)
+    queue.register(driver)
+    var sourceCalls = 0
+    driver.onSource = { sourceCalls += 1; throw BCDContentError.refused("offline") }
+    let key = BCDContentKey(store: "test", id: "large")
+    let job = queue.jobFolder(key)
+    let url = job.appendingPathComponent("plan.json")
+    let fm = FileManager.default
+
+    // Two 1 MiB chunks per file. Only their last eight bytes differ.
+    var builder = try BCDContentPlanBuilder(key: key, title: "Large", version: "1", folder: "Large")
+    let size: Int64 = 1 << 20
+    var prefix = Insecure.MD5()
+    prefix.update(data: Data(count: Int(size) - 8))
+    for i in 0..<10_000 {
+        let file = try builder.addFile("content/group\(i / 100)/asset\(i).bin", size: 2 * size, digest: nil)
+        for j in 0..<2 {
+            var hash = prefix
+            var suffix = UInt64(i * 2 + j).littleEndian
+            withUnsafeBytes(of: &suffix) { hash.update(bufferPointer: $0) }
+            let hex = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            let digest = BCDDigest(.md5, hex)!
+            let chunk = try builder.addChunk(BCDContentChunk(locator: hex, group: "g", fetchSize: size, size: size,
+                                                             fetchDigest: digest, digest: digest, codec: .stored))
+            try builder.addPart(chunk: chunk, chunkOffset: 0, length: size, file: file, fileOffset: Int64(j) * size)
+        }
+    }
+    let plan = try builder.build()
+    driver.plans[key.id] = plan
+    queue.enqueue(key, title: plan.title)
+    // The folder appears before encoding. The main actor must be able to pause during that write.
+    let writing = await waitUntil(10) { fm.fileExists(atPath: job.path) || !queue.hasWork }
+    check(writing && queue.activeKey == key && sourceCalls == 0, "the main actor runs while the plan is being saved")
+    queue.pause(key)
+    check(await waitUntil(10) { !queue.hasWork } && queue.job(key)?.state == .paused && sourceCalls == 0
+          && queue.loadPlan(key)?.identity == plan.identity, "pause waits for a complete plan and starts no source")
+
+    let journal = job.appendingPathComponent("journal")
+    try Data([1]).write(to: journal)
+    sourceCalls = 0
+    queue.enqueue(key, title: plan.title)
+    check(await waitUntil(10) { !queue.hasWork } && driver.storedIdentities == [nil, plan.identity]
+          && sourceCalls == 1 && fm.fileExists(atPath: journal.path), "a valid plan reaches the driver with its journal intact")
+
+    for reason in ["session", "background"] {
+        driver.storedIdentities = []
+        sourceCalls = 0
+        queue.enqueue(key, title: plan.title)
+        try await Task.sleep(nanoseconds: 5_000_000)
+        if reason == "session" {
+            queue.sessionChanged(active: true)
+            queue.sessionChanged(active: false)
+        } else {
+            queue.pauseForBackground()
+            queue.resumeAfterBackground()
+        }
+        check(await waitUntil(10) { !queue.hasWork } && driver.storedIdentities == [plan.identity] && sourceCalls == 1,
+              "a \(reason) hold ending during load resumes exactly once after cancellation")
+    }
+
+    driver.storedIdentities = []
+    sourceCalls = 0
+    queue.enqueue(key, title: plan.title)
+    try await Task.sleep(nanoseconds: 5_000_000)
+    check(queue.activeKey == key && driver.storedIdentities.isEmpty, "the main actor runs while the saved plan is being read")
+    queue.cancel(key)
+    queue.enqueue(key, title: plan.title)
+    check(await waitUntil(10) { driver.cancelledKeys == [key.id] } && !queue.hasWork && queue.job(key) == nil
+          && driver.storedIdentities.isEmpty && sourceCalls == 0 && !fm.fileExists(atPath: job.path),
+          "cancel during load skips planning, blocks re-enqueue until cleanup and removes the plan")
+
+    let small = try makePlan(fx.plans["main"]!, id: key.id)
+    driver.plans[key.id] = small
+    var invalid = small
+    invalid.parts.removeLast()
+    invalid.identity = invalid.computeIdentity()
+    let foreign = try makePlan(fx.plans["main"]!, id: "other")
+    try fm.createDirectory(at: job, withIntermediateDirectories: true)
+    for (kind, data) in [("malformed", Data("{".utf8)), ("foreign", try JSONEncoder().encode(foreign)),
+                         ("incomplete", try JSONEncoder().encode(invalid))] {
+        try data.write(to: url)
+        try Data([1]).write(to: journal)
+        driver.storedIdentities = []
+        queue.enqueue(key, title: plan.title)
+        check(await waitUntil(10) { !queue.hasWork } && driver.storedIdentities == [nil]
+              && queue.loadPlan(key)?.identity == small.identity && !fm.fileExists(atPath: journal.path),
+              "the \(kind) plan is replaced without reusing its journal")
+    }
+
+    driver.sources[key.id] = TestSource([])
+    driver.onSource = { [weak queue] in queue?.pause(key) }
+    queue.enqueue(key, title: small.title)
+    check(await waitUntil(10) { !queue.hasWork } && queue.job(key)?.state == .paused
+          && !fm.fileExists(atPath: queue.stage(key, root: root)!.path), "a source returning after pause starts no download")
 }
 
 @MainActor func queuePhase(_ fx: Fixture) async {
@@ -856,6 +966,8 @@ final class Flag: @unchecked Sendable { var on = false }
     let restored = BCDContentQueue(folder: state)
     check(restored.job(key("five"))?.state == .paused && restored.job(key("five"))?.title == "Five",
           "after a restart the paused job is listed as paused")
+    do { try await queuePlans(fx, root: root) }
+    catch { check(false, "queue plan I/O: \(error)") }
 }
 
 @main struct Harness {
