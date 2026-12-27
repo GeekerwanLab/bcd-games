@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS. Check the cloud page formats each conflict once.
 """The cloud page lists the saves a sync would move, before anything moves, and can check again without moving anything
 (app/Madeira/BCDGamePage.swift, BCDGamePageLive.swift, SteamCloud.swift, SteamOwnedLibrary.swift).
 
@@ -68,6 +69,7 @@ check("a sync works from its own current plan", "pendingUp" not in sync and "pen
 
 # ---- 3. the page and the live side
 cloud_page = page[page.index("    private func cloudPage(_ cloud: BCDCloudSaves) -> some View {"):page.index("    // MARK: Recommended settings")]
+check("each conflicting save formats its two lines once", cloud_page.count("conflict.lines(") == 1)
 check("the page shows a direction's heading and rows only when something waits that way",
       "if !list.rows.isEmpty {" in cloud_page and "BCDEyebrow(text: BCDCloudPendingList.heading(up: up, cloud: names.cloud))" in cloud_page
       and "BCDCloudPendingList.rows(d.cloudPending, up: true, size: BCDFormat.bytes)" in cloud_page)
