@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 GeekerwanLab
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
+// Modified 2026-12-27 for GLaDiOS. Check conflict sources on the cloud page.
+// Modified 2026-12-27 for GLaDiOS. Check stale decisions through the actual menu.
 import Foundation
 
 // Bridge the existing host fixtures to one Epic game. No live library or store.
@@ -33,6 +35,109 @@ struct DeckHub {
         guard let cloud = model.details.cloud, let button = rows(model, cloud).first(where: { $0.id == id }),
               button.enabled, !button.still else { require(false, "Unavailable button: \(id)"); return }
         button.run()
+    }
+
+    static func conflictChoices() async throws {
+        let app = Runs.app, cloud = Runs.cloud
+        let package = try EpicSaveWriter.package(files: [.init(path: "save.dat", data: Data("NET".utf8))],
+                                                 appName: app, accountID: "player", saveFolder: "{InstallDir}/Saves",
+                                                 date: Date(timeIntervalSince1970: 1_700_000_000))
+        let remote = Dictionary(uniqueKeysWithValues: package.uploads.map { ("memory/" + $0.path, $0.data) })
+        Runs.api.files = remote
+        await cloud.check(app)
+        require(cloud.state(app).received == 1 && Runs.record?.baseline != nil)
+        let folder = LibraryModel.drive.appendingPathComponent("moved")
+        Runs.epic.installs[app]?.hostFolder = folder
+        let slot = folder.appendingPathComponent("Saves/save.dat")
+        try FileManager.default.createDirectory(at: slot.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for (device, service) in [(false, true), (true, false), (true, true), (false, false)] {
+            if device { try Data().write(to: slot) }
+            else if FileManager.default.fileExists(atPath: slot.path) { try FileManager.default.removeItem(at: slot) }
+            Runs.api.files = service ? remote : [:]
+            await cloud.check(app, automatic: false)
+            model.reload()
+            let state = model.details.cloud!
+            let buttons = rows(model, state).filter { $0.enabled && !$0.still }
+            require(buttons.contains { $0.id == "cloudwins" } == service)
+            require(buttons.contains { $0.id == "devicewins" } == device)
+            for id in ["cloudwins", "devicewins"] where buttons.contains(where: { $0.id == id }) {
+                tap(id)
+                require(model.pending != nil)
+                model.answer(false)
+            }
+        }
+        try Runs.reset()
+        print("PASS: only nonempty save sources are offered, including a zero-byte save")
+    }
+
+    // Keep the confirmation open across a change, including one made after
+    // answer() queues the backend task but before that task starts.
+    static func changedConflict() async throws {
+        let app = Runs.app, cloud = Runs.cloud, api = Runs.api
+        func service(_ value: String) throws {
+            let package = try EpicSaveWriter.package(files: [.init(path: "save.dat", data: Data(value.utf8))],
+                                                     appName: app, accountID: "player", saveFolder: "{InstallDir}/Saves",
+                                                     date: Date(timeIntervalSince1970: 1_700_000_000))
+            api.files = Dictionary(uniqueKeysWithValues: package.uploads.map { ("memory/" + $0.path, $0.data) })
+        }
+        func completed() async throws {
+            for _ in 0..<3000 {
+                if !cloud.isBusy && (api.calls.contains("list") || cloud.state(app).phase == .idle) { return }
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            require(false, "Missing comparison after confirmation")
+        }
+        for mode in ["source", "target", "queued", "account", "install", "recheck", "row", "upload"] {
+            try Runs.reset()
+            try service("NET")
+            await cloud.check(app)
+            let before = Runs.record
+            let folder = LibraryModel.drive.appendingPathComponent(mode)
+            Runs.epic.installs[app]?.hostFolder = folder
+            let file = folder.appendingPathComponent("Saves/save.dat")
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if mode == "upload" {
+                api.files = [:]
+                try Data("NET".utf8).write(to: file)
+            }
+            await cloud.check(app)
+            model.reload()
+            let id = mode == "upload" ? "devicewins" : "cloudwins"
+            let button = rows(model, model.details.cloud!).first { $0.id == id }!
+            if mode == "row" { try service("NEW"); await cloud.check(app); model.reload() }
+            button.run()
+            require(model.pending != nil)
+            switch mode {
+            case "source": try service("NEW")
+            case "target", "upload": try Data("NEW".utf8).write(to: file)
+            case "account": Runs.epic.accountID = "other"
+            case "install": Runs.epic.installs[app]?.catalogItemId = "another"
+            case "recheck": try service("NEW"); await cloud.check(app)
+            default: break
+            }
+            api.calls = []
+            backend.calls = []
+            model.answer(true)
+            if mode == "queued" { try service("NEW") }
+            if mode == "row" || mode == "recheck" { require(backend.calls.isEmpty && api.calls.isEmpty) }
+            else { try await completed() }
+            require(!api.calls.contains("chunk") && Runs.record == before, mode)
+            let local = try? Data(contentsOf: file)
+            require(local == (mode == "target" || mode == "upload" ? Data("NEW".utf8) : nil), mode)
+            Runs.epic.accountID = "player"
+            if mode == "queued" {
+                model.reload()
+                tap(id)
+                api.calls = []
+                model.answer(true)
+                try await completed()
+                let contents = try Data(contentsOf: file)
+                require(contents == Data("NEW".utf8) && cloud.state(app).verdict == .inSync)
+            }
+        }
+        try Runs.reset()
+        api.files = [:]
+        print("PASS: changed comparisons require a fresh choice, including a queued answer")
     }
 
     static func main() async throws {
@@ -71,6 +176,8 @@ struct DeckHub {
 
         // With the global default still on, build a real common record, then stop a second comparison.
         profile.set(key, nil)
+        try await conflictChoices()
+        try await changedConflict()
         await Runs.cloud.check(Runs.app)
         let before = Runs.record
         require(before?.baseline != nil)

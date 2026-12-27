@@ -11,6 +11,8 @@
 // Modified 2026-12-27 for GLaDiOS: localize the launch check status and note separately.
 // Modified 2026-12-27 for GLaDiOS to report save omissions for both size and file count limits.
 
+// Modified 2026-12-27 for GLaDiOS. Offer only available save sources for a conflict.
+// Modified 2026-12-27 for GLaDiOS. Keep a pending decision tied to the comparison shown in Options.
 import Combine
 import Foundation
 import SwiftUI
@@ -481,6 +483,9 @@ struct BCDGameDetails: Equatable {
     var cloudNames = BCDCloudNames()
     /// The saves Steam Cloud and this device disagree on.
     var cloudConflicts: [BCDCloudConflict] = []
+    var cloudComparison: UUID?
+    var canKeepCloudSaves = true
+    var canKeepDeviceSaves = true
     /// The saves the next sync would move, one way or the other (the last comparison's plan). Empty for a store that does not tell.
     var cloudPending: [BCDCloudPending] = []
     /// The cloud page offers Check again (Steam's cloud: a comparison that moves nothing).
@@ -1222,6 +1227,7 @@ struct BCDGameFact: Identifiable, Equatable {
 struct BCDGamePending: Equatable {
     var action: BCDGameAction
     var question: BCDGameQuestion
+    var cloudComparison: UUID?
     /// What the question's second yes does (`question.alternative` names it).
     var alternative: BCDGameAction? = nil
     /// Not a question yet: Install waits for the DLC lookup ("Checking your DLC…"); the card turns into the DLC question, or
@@ -1369,7 +1375,7 @@ struct BCDGamePending: Equatable {
     }
 
     /// Does the action, or asks first when it deletes, replaces or sends something.
-    func request(_ action: BCDGameAction) {
+    func request(_ action: BCDGameAction, cloudComparison: UUID? = nil) {
         guard let game else { return }
         if case .set(let id, let value) = action {
             if let setting = details.setting(id)?.setting {
@@ -1391,7 +1397,9 @@ struct BCDGamePending: Equatable {
             if details.dlcCheck == .failed { backend?.set(BCDGameDLC.skipID, to: "lookup-failed", for: game) }
         }
         if let question = action.question(for: game, details: details) {
-            pending = BCDGamePending(action: action, question: question)
+            var asked = BCDGamePending(action: action, question: question)
+            if case .keepCloud = action { asked.cloudComparison = cloudComparison ?? details.cloudComparison }
+            pending = asked
             return
         }
         run(action, game)
@@ -1402,6 +1410,11 @@ struct BCDGamePending: Equatable {
         if asked.checking { checkTimeout?.cancel() }
         pending = nil
         if yes, let game {
+            if let comparison = asked.cloudComparison {
+                // The page may not have received the backend's change notification yet.
+                reload()
+                guard details.cloudComparison == comparison else { return }
+            }
             run(asked.action, game)
         } else if case .applyRecommended(let changes) = asked.action {
             messages["recommended"] = "Not applied: \(changes) change\(changes == 1 ? "" : "s") waiting"
@@ -2771,14 +2784,17 @@ private struct BCDGameOptionsList: View {
             rows.append(BCDGameRow(id: "cloudcheck", title: BCDCloudPendingList.checkTitle, symbol: "arrow.clockwise",
                                    detail: BCDCloudPendingList.checkDetail, run: { model.request(.set(BCDCloudPendingList.checkAction, "run")) }))
         }
-        if case .differ = cloud {
+        let comparison = d.cloudComparison
+        if case .differ = cloud, d.canKeepCloudSaves {
             rows.append(BCDGameRow(id: "cloudwins", title: "Use \(names.cloud)'s saves",
-                                   detail: "This device's copies are backed up first.", run: { model.request(.keepCloud(fromCloud: true)) }))
+                                   detail: "This device's copies are backed up first.", run: { model.request(.keepCloud(fromCloud: true), cloudComparison: comparison) }))
+        }
+        if case .differ = cloud, d.canKeepDeviceSaves {
             rows.append(BCDGameRow(id: "devicewins", title: "Keep this device's saves",
                                    detail: names.keepsOlder
                                        ? "They go up to \(names.cloud) as its newest snapshot. \(names.cloud) keeps its older ones."
                                        : "\(names.cloud)'s copies are backed up first. Saves missing here stay missing, and \(names.cloud) keeps them.",
-                                   run: { model.request(.keepCloud(fromCloud: false)) }))
+                                   run: { model.request(.keepCloud(fromCloud: false), cloudComparison: comparison) }))
         }
         if d.canTurnOffCloud {
             rows.append(BCDGameRow(id: "cloudoff", title: "Turn off \(names.cloud) for this game", symbol: "icloud.slash",

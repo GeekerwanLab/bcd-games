@@ -3,6 +3,7 @@
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Modified 2026-12-27 for GLaDiOS. Exercise controller ownership when an install or account changes.
+# Modified 2026-12-27 for GLaDiOS. Check the shared entry for conflict confirmation.
 """Epic's cloud saves in BCD (build 632; app/Madeira/BCDEpic/EpicFormats.swift, EpicCloudSaves.swift, BCDEpicCloudCore.swift, BCDEpicCloud.swift).
 
 A cloud save is a snapshot (a manifest and the 1 MiB chunks it names) in the account's savesync folder for the game; an upload is a new snapshot and
@@ -122,7 +123,8 @@ check("Self.isOn(entry)" in perform and "update(app)" in perform and "look(run,"
       and perform.index("Self.isOn(entry)") < perform.index("update(app)") < perform.index("look(run,"),
       "a disabled game is rejected before state changes or service requests")
 for action in ("check", "syncNow", "resolve"):
-    check("await perform(app)" in section(cloud, "    func " + action + "(_ app: String"),
+    call = "await perform(app, confirming: shown != nil)" if action == "resolve" else "await perform(app)"
+    check(call in section(cloud, "    func " + action + "(_ app: String"),
           f"{action}: use the shared session and switch checks")
 check("guard let record = epic.installs[app], let entry = entry(of: record), Self.isOn(entry) else { continue }" in cloud, "the startup check skips every game whose switch is off")
 check(cloud.count("transport.writeTargets") == 0 and cloud.count("EpicCloudSaves.upload(") == 1, "the only write to Epic is one upload call")

@@ -2,7 +2,9 @@
 // Copyright 2026 thebcd69 (BCD)
 // Portions copyright 2026 Tabîrcă Nicolae-Eduard: code taken from https://github.com/willfaust/Madeira (pull request #443)
 // under GPL-3.0-or-later and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+// Modified 2026-12-27 for GLaDiOS. Scope Epic baselines and keep sync records within the read limit.
 
+// Modified 2026-12-27 for GLaDiOS. Identify the conflict offered for confirmation.
 import Foundation
 
 // Epic's cloud saves in BCD, the parts that need no app (build 632; docs/EPIC.md "Cloud saves"): the save service over BCD's own Epic
@@ -126,6 +128,8 @@ struct BCDEpicCloudRecord: Codable, Equatable {
     var config: EpicSaveConfig?
     var noCloud = false
     var baseline: EpicSaveBaseline?
+    /// Digest of the save folder relative to the prefix. Absent in older records.
+    var baselineFolder: Data?
 }
 
 enum BCDEpicCloudStore {
@@ -137,10 +141,57 @@ enum BCDEpicCloudStore {
         return records.filter { BCDEpicCatalog.validAppName($0.key) }
     }
 
-    static func save(_ records: [String: BCDEpicCloudRecord], to url: URL) {
-        guard let data = try? JSONEncoder().encode(records) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+    // Do not replace the last readable set with one load() would discard.
+    @discardableResult
+    static func save(_ records: [String: BCDEpicCloudRecord], to url: URL) -> Bool {
+        save(records, to: url, adding: [:]) != nil
+    }
+
+    // The requested change takes priority. Only add pending bindings to
+    // existing unbound baselines, never to a replacement or a forgotten game.
+    static func save(_ records: [String: BCDEpicCloudRecord], to url: URL,
+                     adding pending: [String: Data]) -> [String: BCDEpicCloudRecord]? {
+        do {
+            let encoder = JSONEncoder()
+            // A Base64 slash must not decide which profile can claim a legacy
+            // baseline after a restart. Keep every SHA-256 binding the same size.
+            encoder.outputFormatting = .withoutEscapingSlashes
+            let extras = pending.filter { records[$0.key]?.baseline != nil && records[$0.key]?.baselineFolder == nil }
+            var next = records
+            for (app, folder) in extras { next[app]?.baselineFolder = folder }
+            var data = try encoder.encode(next)
+            if data.count > maxBytes && !extras.isEmpty {
+                // Measure only the extra field with the same encoder instead
+                // of re-encoding the whole store once per pending game.
+                let base = try encoder.encode(BCDEpicCloudRecord()).count
+                let sizes = try extras.map { app, folder in
+                    (app: app, bytes: try encoder.encode(BCDEpicCloudRecord(baselineFolder: folder)).count - base)
+                }.sorted { ($0.bytes, $0.app) > ($1.bytes, $1.app) }
+                var excess = data.count - maxBytes
+                for item in sizes {
+                    next[item.app]?.baselineFolder = nil
+                    excess -= item.bytes
+                    if excess <= 0 { break }
+                }
+                data = try encoder.encode(next)
+            }
+            guard data.count <= maxBytes else { return nil }
+            // Older builds omit baselineFolder and escape slashes on save.
+            // Even their next write must fit. Escaping can at most double
+            // the size, so small stores need no second encoding.
+            if data.count > maxBytes / 2 {
+                var legacy = next
+                for app in next.keys where next[app]?.baselineFolder != nil {
+                    legacy[app]?.baselineFolder = nil
+                }
+                guard try JSONEncoder().encode(legacy).count <= maxBytes else { return nil }
+            }
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return next
+        } catch {
+            return nil
+        }
     }
 }
 
@@ -165,6 +216,11 @@ struct BCDEpicCloudState: Equatable {
         var deviceDate: Date?
     }
 
+    struct Choice: Equatable {
+        let id = UUID()
+        let digest: Data
+    }
+    var choice: Choice?
     var phase = Phase.idle
     var verdict: EpicSaveVerdict?
     var deviceFiles = 0, cloudFiles = 0
