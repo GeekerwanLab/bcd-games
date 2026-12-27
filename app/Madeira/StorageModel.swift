@@ -8,6 +8,7 @@
 //  and the shader caches all grow without the user ever seeing them; a phone
 //  that fills up kills the game mid-session in ways that look like our bugs.
 //
+// Modified 2026-12-27 for GLaDiOS to remeasure shared files after a clear.
 
 import SwiftUI
 
@@ -26,6 +27,7 @@ struct StorageItem: Identifiable {
 final class StorageModel: ObservableObject {
     @Published private(set) var sizes: [String: Int64] = [:]
     @Published private(set) var busy = false
+    private var rescanAfterClear = false
 
     static var documents: URL? { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first }
 
@@ -60,12 +62,23 @@ final class StorageModel: ObservableObject {
     func refresh() {
         guard !busy else { return }
         busy = true
+        measure()
+    }
+
+    private func measure() {
+        rescanAfterClear = false
         DispatchQueue.global(qos: .utility).async {
             var out: [String: Int64] = [:]
             for item in StorageModel.items {
                 out[item.id] = item.urls().reduce(Int64(0)) { $0 + StorageModel.size(of: $1) }
             }
             DispatchQueue.main.async {
+                // Several clears can finish during one scan. Drop its stale
+                // result and stay busy for a single fresh pass.
+                if self.rescanAfterClear {
+                    self.measure()
+                    return
+                }
                 self.sizes = out
                 self.busy = false
             }
@@ -76,7 +89,10 @@ final class StorageModel: ObservableObject {
         guard item.deletable else { return }
         DispatchQueue.global(qos: .utility).async {
             for u in item.urls() { try? FileManager.default.removeItem(at: u) }
-            DispatchQueue.main.async { self.refresh() }
+            DispatchQueue.main.async {
+                if self.busy { self.rescanAfterClear = true }
+                else { self.refresh() }
+            }
         }
     }
 
