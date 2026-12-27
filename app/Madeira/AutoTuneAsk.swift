@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Present a pending auto-tune fix as a suggestion in Chinese and English.
 //
 //  AutoTuneAsk.swift
 //  Madeira
@@ -90,9 +91,24 @@ enum AutoTuneAsk {
 
     /// What the result says while a fix waits.
     static func message(_ offer: AutoTuneOffer) -> String {
-        offer.message.replacingOccurrences(of: "The next start tries: ", with: "Auto-tune would try: ")
-            .replacingOccurrences(of: " Restart GLaDiOS and play again.", with: "")
-            + "\n\n选择「下次启动时尝试」并重启 GLaDiOS 后才会生效。选择「暂不」会保留当前设置和游戏详情页上的建议。"
+        let text = offer.message
+        guard let lines = offer.state.candidate, !lines.isEmpty else { return text }
+
+        // Match the whole generated ending so quoted text in dialogs, settings and reasons survives.
+        let detail = lines.joined(separator: "; ") + "." + (offer.reason.map { " " + $0 } ?? "")
+        let instructions = "\n\n选择「下次启动时尝试」并重启 GLaDiOS 后才会生效。选择「暂不」会保留当前设置和游戏详情页上的建议。"
+        let automatic = "下次启动将尝试 " + detail + " 请重启 GLaDiOS 后再试。"
+        if text.hasSuffix(automatic) {
+            return String(text.dropLast(automatic.count)) + "自动调优建议下次启动尝试 " + detail + instructions
+        }
+        for restart in [" Restart GLaDiOS and play again.", " Restart BCD and play again."] {
+            let ending = "The next start tries: " + detail + restart
+            if text.hasSuffix(ending) {
+                return String(text.dropLast(ending.count)) + "Auto-tune would try: " + detail
+                    + "\n\nNothing changes until you say so. Choose “Try it next start” and restart GLaDiOS to try the fix. “Not now” keeps your settings and the suggestion on the game’s page."
+            }
+        }
+        return text + instructions
     }
 
     /// The game page's words for a waiting fix.

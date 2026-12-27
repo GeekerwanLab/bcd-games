@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Check the localized pending-fix prompt and preserve quoted diagnostics.
 
 // The checks of tests/host/check-autotune-ask.py, compiled with app/Madeira/AutoTuneCore.swift and AutoTuneAsk.swift and the two
 // stand-ins below (the log and the result's text; the real ones are in LogStore.swift and AutoTune.swift).
@@ -18,8 +19,11 @@ struct AutoTuneOffer {
     var windowsPath: String
     var state: AutoTuneState
     var ask = false
+    var reason: String? = "It helps."
+    var messageOverride: String?
     var message: String {
-        "Game crashed.\n\nThe next start tries: " + (state.candidate ?? []).joined(separator: "; ") + ". It helps. Restart BCD and play again."
+        if let messageOverride { return messageOverride }
+        return "Game crashed.\n\nThe next start tries: " + (state.candidate ?? []).joined(separator: "; ") + ". It helps. Restart BCD and play again."
     }
 }
 
@@ -56,6 +60,19 @@ struct AutoTuneOffer {
         check("on: its words say nothing changes without a yes, and drop the restart line",
               AutoTuneAsk.message(offer).contains("Auto-tune would try: env.B = 1") && AutoTuneAsk.message(offer).contains("Nothing changes until you say so")
               && !AutoTuneAsk.message(offer).contains("Restart BCD and play again"))
+        var english = offer
+        english.messageOverride = "Game crashed.\n\nThe next start tries: env.B = 1. It helps. Restart GLaDiOS and play again."
+        check("the English prompt also accepts the GLaDiOS name", AutoTuneAsk.message(english) == AutoTuneAsk.message(offer))
+        var localized = offer
+        let quote = "下次启动将尝试 env.B = 1. 请重启 GLaDiOS 后再试。"
+        let dialog = "游戏提示「\(quote)」\n\n"
+        localized.reason = quote
+        localized.messageOverride = dialog + "下次启动将尝试 env.B = 1. \(quote) 请重启 GLaDiOS 后再试。"
+        let instructions = "\n\n选择「下次启动时尝试」并重启 GLaDiOS 后才会生效。选择「暂不」会保留当前设置和游戏详情页上的建议。"
+        let expected = dialog + "自动调优建议下次启动尝试 env.B = 1. \(quote)" + instructions
+        check("localized ask changes only the automatic instructions", AutoTuneAsk.message(localized) == expected)
+        localized.messageOverride = dialog + "env.B = 1"
+        check("an unfamiliar message keeps its text and controls", AutoTuneAsk.message(localized) == localized.message + instructions)
         var retry = s; retry.candidate = []
         check("a retry with nothing changed needs no yes", AutoTuneAsk.waiting(retry, path).isEmpty && AutoTuneAsk.layer(retry, path) == retry.layerLines)
         var none = s; none.candidate = nil
