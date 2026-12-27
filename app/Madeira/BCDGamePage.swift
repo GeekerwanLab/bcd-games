@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Handle the Turn off action on the cloud page.
 // Modified 2026-12-03: Edition presentation for game details and options.
 // Modified 2026-12-04: storefront install entry and compatibility reports.
 // Modified 2026-12-17: resolve Workshop App IDs the same way as Mods, including preview games.
@@ -520,6 +521,12 @@ struct BCDGameDetails: Equatable {
 
     /// Check and repair files for this game: what the backend offers (a Steam game BCD downloaded, a GOG game BCD installed).
     func offersRepair(_ game: BCDGame?) -> Bool { canRepair }
+
+    // The cloud page offers this action outside the ordinary settings groups.
+    var canTurnOffCloud: Bool {
+        guard cloudNames.optIn, let cloud else { return false }
+        return cloud != .off && cloud != .unsupported && cloud != .signedOut
+    }
 
     func setting(_ id: String) -> (group: BCDGameSettingGroup, setting: BCDGameSetting)? {
         for group in groups {
@@ -1352,9 +1359,11 @@ struct BCDGamePending: Equatable {
     func request(_ action: BCDGameAction) {
         guard let game else { return }
         if case .set(let id, let value) = action {
-            // An unchanged value, or a setting that cannot change now, does nothing.
-            guard let setting = details.setting(id)?.setting, setting.locked == nil,
-                  setting.kind == .action || setting.value != value else { return }
+            if let setting = details.setting(id)?.setting {
+                guard setting.locked == nil, setting.kind == .action || setting.value != value else { return }
+            } else {
+                guard id == BCDCloudSetting.enabled, value == "0", details.canTurnOffCloud else { return }
+            }
         }
         // A first install of a game with owned DLC asks once whether to take the DLC too (BCDGameDLC.swift). While Steam is
         // still being asked which DLC the player owns, Install waits for the answer ("Checking your DLC…").
@@ -2759,7 +2768,7 @@ private struct BCDGameOptionsList: View {
                                        : "\(names.cloud)'s copies are backed up first. Saves missing here stay missing, and \(names.cloud) keeps them.",
                                    run: { model.request(.keepCloud(fromCloud: false)) }))
         }
-        if names.optIn, cloud != .off, cloud != .unsupported, cloud != .signedOut {
+        if d.canTurnOffCloud {
             rows.append(BCDGameRow(id: "cloudoff", title: "Turn off \(names.cloud) for this game", symbol: "icloud.slash",
                                    detail: "Nothing more is read or sent. What is in the cloud stays.", run: { model.request(.set(BCDCloudSetting.enabled, "0")) }))
         }
