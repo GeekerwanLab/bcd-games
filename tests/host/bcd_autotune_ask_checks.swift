@@ -3,6 +3,8 @@
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Modified 2026-12-27 for GLaDiOS. Check the localized pending-fix prompt and preserve quoted diagnostics.
 // Modified 2026-12-27 for GLaDiOS. Exercise the production alert renderer, rule scan and language changes.
+// Modified 2026-12-27 for GLaDiOS. Check conditional rule actions, memory tiers and same-ID overrides.
+// Modified 2026-12-27 for GLaDiOS. Exercise optional DXMT, .NET and Dock explanations in both languages.
 
 import Foundation
 
@@ -19,8 +21,53 @@ private func makeOffer(windowsPath: String, state: AutoTuneState, ask: Bool = fa
         if !ok { failures += 1 }
     }
 
+    static func checkReasons(_ rules: [AutoTuneRule], _ path: String, _ language: String) {
+        let cases = [
+            ("pool-split-exhausted", "JIT", "分段分配", "split pool"),
+            ("mfplay-dll-optin", "mfplay.dll", "播放组件", "Wine's mfplay.dll"),
+            ("bgfx-opengl-no-context", "BGFX", "桌面版 OpenGL", "Desktop OpenGL"),
+            ("swap-8gb-memory-kill-sure", "3072 MB", "交换文件", "swap file"),
+            ("swap-16gb-memory-kill-sure", "3072 MB", "交换文件", "swap file"),
+            ("dxmt-hang-fresh-set", "Direct3D 11", "已知问题", "one known cause"),
+            ("dotnet-stub-page-tail-read", ".NET", "内存访问顺序", "stricter memory ordering"),
+            ("rockstar-launcher-steam-113-trace", "113", "通用提示", "generic"),
+            ("dock-steamapi-create-pipe-trace", "create pipe failed", "注册表值", "registry values")
+        ]
+        for (id, diagnostic, chinese, english) in cases {
+            guard let rule = rules.first(where: { $0.id == id }) else { check("missing rule \(id)", false); continue }
+            var state = AutoTuneState(status: "trying")
+            state.candidateRule = id
+            state.candidate = rule.lines
+            var offer = makeOffer(windowsPath: path, state: state)
+            offer.candidateReason = rule.reason
+            offer.reason = AutoTuneState.deckRuleReason(id) ?? rule.reason
+            for lang in ["zh-Hans", "en"] {
+                UserDefaults.standard.set(lang, forKey: language)
+                let text = AutoTuneAsk.message(offer)
+                check("\(lang) pending \(id) explains the option without committing to it",
+                      AutoTuneAsk.asks(offer) && AutoTuneAsk.layer(state, path).isEmpty
+                      && text.contains(diagnostic) && text.contains(lang == "zh-Hans" ? chinese : english)
+                      && !text.contains("下次将") && !text.contains("下次会") && !text.contains("Auto-tune will try")
+                      && !text.lowercased().contains("the next start ")
+                      && (lang != "zh-Hans" || !text.contains("iOS closed the game")))
+                let custom = "Why? › Not now › 下次将尝试分段分配。Auto-tune will try Desktop OpenGL on the next start. The next start records this."
+                var overridden = offer
+                overridden.candidateReason = custom
+                overridden.reason = AutoTuneState.deckRuleReason(id) ?? custom
+                overridden.report.dialogs = [custom]
+                check("\(lang) \(id) preserves both dialog and override", AutoTuneAsk.message(overridden).components(separatedBy: custom).count == 3)
+                AutoTuneAsk.approve(state, path)
+                check("\(lang) approved \(id) has the normal result and parameters",
+                      !AutoTuneAsk.asks(offer) && AutoTuneAsk.message(offer) == offer.message
+                      && AutoTuneAsk.layer(state, path) == state.layerLines && !state.layerLines.isEmpty)
+                AutoTuneAsk.forget(path)
+            }
+        }
+    }
+
     static func checkMemory(_ path: String, _ language: String) {
         let rules = AutoTune.rules(), signals = AutoTuneEngine.signals(rules)
+        checkReasons(rules, path, language)
         let scanner = AutoTuneLogScanner(signals: signals)
         scanner.feed(Data("[device] model=Test ram=12288 MB\n[footprint] rev=ml358 phys=6050 MB (peak 6050 MB)\n".utf8))
         scanner.finish()

@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Respect custom rule reasons and localize the pending graphics and swap suggestions.
 // Modified 2026-12-27 for GLaDiOS. Keep cached Auto-tune state tied to the file read.
+// Modified 2026-12-27 for GLaDiOS. Describe optional fixes and logging without promising an unapproved start.
 //
 //  AutoTune.swift
 //  Madeira
@@ -655,6 +657,30 @@ struct AutoTuneText {
     }
 
     func deckText(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+
+    /// Describe what enabling an option does. The surrounding alert owns the decision and timing.
+    func optionEffect(_ id: String) -> String? {
+        switch id {
+        case "dxmt-hang-fresh-set":
+            return deckText(
+                "游戏绘制画面时 GPU 失去响应。此选项使用 GLaDiOS 新版 Direct3D 11 转译层，其中已修复一种会导致 GPU 失去响应的已知问题。若尝试后问题依旧，请发送日志。",
+                "The GPU hung while the game was drawing. This option uses GLaDiOS's newer Direct3D 11 translation layer, which fixes one known cause of this hang. If it still happens, send the log.")
+        case "dotnet-stub-page-tail-read":
+            return deckText(
+                "这款 .NET 游戏在窗口打开约一秒后停止运行，故障发生在运行时内部。此选项要求模拟器更严格地控制内存访问顺序，会降低运行速度。若未改善，自动调优会撤销此改动。",
+                "The game stopped inside the .NET runtime a second after its window opened. This option asks the emulator for stricter memory ordering, which reduces speed. Auto-tune reverts the change if it does not help.")
+        case "rockstar-launcher-steam-113-trace":
+            return deckText(
+                "Rockstar 启动器未找到 GLaDiOS Dock 启动的 Steam 客户端（错误 113）。启动器的“reinstall the game”是通用提示，不能据此判断安装已损坏。原因尚不明确。启用此选项后，日志会记录启动器的 Steam 接口库查找了哪些内容。请发送该次运行的日志。",
+                "Rockstar's launcher could not find the Steam client started by GLaDiOS Dock (error 113). The launcher's \"reinstall the game\" message is generic and does not indicate a damaged installation. The cause is unknown. This option records what the launcher's Steam library looks for. If you try it, send the log from that run.")
+        case "dock-steamapi-create-pipe-trace":
+            return deckText(
+                "游戏未能连接到 GLaDiOS Dock 启动的 Steam 客户端（SteamAPI_Init failed: create pipe failed）。原因尚不明确。启用此选项后，日志会记录游戏的 Steam 接口库查找了哪些 Windows 对象、注册表值和文件。请发送该次运行的日志。",
+                "The game could not reach the Steam client started by GLaDiOS Dock (SteamAPI_Init failed: create pipe failed). The cause is unknown. This option records which Windows objects, registry values and files the game's Steam library looks for. If you try it, send the log from that run.")
+        default:
+            return nil
+        }
+    }
 }
 
 /// What the app tells the user after a tuned session (ContentView's alert).
@@ -759,7 +785,7 @@ struct AutoTuneOffer: Equatable {
                                     : copy.deckText("下次启动将尝试 ", "The next start tries: ")
                     text += c.joined(separator: "; ") + "."
                 }
-                if let reason = candidateExplanation(copy) { text += " " + reason }
+                if let reason = candidateExplanation(copy, pending: pending) { text += " " + reason }
                 if pending {
                     text += copy.deckText(
                         "\n\n选择「下次启动时尝试」并重启 GLaDiOS 后才会生效。选择「暂不」会保留当前设置和游戏详情页上的建议。",
@@ -790,15 +816,36 @@ struct AutoTuneOffer: Equatable {
         return gb == gb.rounded() ? "\(Int(gb)) GB" : String(format: "%.1f GB", gb)
     }
 
-    private func candidateExplanation(_ copy: AutoTuneText) -> String? {
+    private func candidateExplanation(_ copy: AutoTuneText, pending: Bool) -> String? {
         guard let reason, let id = state.candidateRule else { return reason }
-        // Only the built-in explanation is ours. Overrides and arbitrary quotes are data.
-        if id == "swap-12gb-memory-kill-sure",
-           reason == "iOS closed the game at its memory limit; a 6144 MB swap file moves large allocations out of RAM on this device." {
-            return copy.deckText("游戏达到内存上限后被 iOS 关闭。6144 MB 的交换文件可将占用较多内存的数据暂存到磁盘。", reason)
+        // The rule file may override an existing ID, even with an empty explanation.
+        // Never treat its text, a dialog or a setting as part of the app's instructions.
+        if let original = candidateReason, reason == AutoTuneState.deckRuleReason(id) {
+            guard copy.chinese, AutoTuneState.hasOriginalMessage(id, original) else { return original }
+            return AutoTuneState.deckRuleReason(id, pending: pending)
         }
-        if !copy.chinese, reason == AutoTuneState.deckRuleReason(id) { return candidateReason ?? reason }
-        return reason
+        if (pending || copy.chinese), let effect = copy.optionEffect(id),
+           AutoTuneState.hasOriginalMessage(id, reason) {
+            return effect
+        }
+        switch id {
+        case "bgfx-opengl-no-context":
+            guard AutoTuneState.hasOriginalMessage(id, reason) else { return reason }
+            if pending {
+                return copy.deckText("未开启 OpenGL，游戏无法初始化 BGFX 渲染器。可以尝试桌面版 OpenGL。",
+                                     "The game could not initialize its BGFX renderer with OpenGL off. Desktop OpenGL may help.")
+            }
+            return copy.deckText("未开启 OpenGL，游戏无法初始化 BGFX 渲染器。下次启动将尝试桌面版 OpenGL。", reason)
+        case "swap-8gb-memory-kill-sure", "swap-8gb-memory-kill", "swap-8gb-memory-dialog",
+             "swap-12gb-memory-kill-sure", "swap-12gb-memory-kill", "swap-12gb-memory-dialog",
+             "swap-16gb-memory-kill-sure", "swap-16gb-memory-kill", "swap-16gb-memory-dialog":
+            guard copy.chinese, AutoTuneState.hasOriginalMessage(id, reason) else { return reason }
+            let size = id.hasPrefix("swap-12gb-") ? 6144 : 3072
+            let cause = id.hasSuffix("-dialog") ? "游戏提示内存不足。" : "游戏达到内存上限后被 iOS 关闭。"
+            return cause + "\(size) MB 的交换文件可将占用较多内存的数据暂存到磁盘。"
+        default:
+            return reason
+        }
     }
 
     /// Round 660 (M089): a memory kill whose last footprint line was at 95 % of the limit or more, in words; nil below that or without the numbers.

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS. Check that the confirmation state reaches the candidate explanation.
 # Modified 2026-12-27 for GLaDiOS. Isolate host preferences and verify the current Ask alert and localized prompt.
 # Modified 2026-12-27 for GLaDiOS. Compile the production offer and exercise a real memory rule in both languages.
 """Auto-tune's "Ask before trying a fix" (Porthole port, item 10; app/Madeira/AutoTuneAsk.swift). No iPhone.
@@ -94,6 +95,11 @@ final class UserDefaults {
             check("a real memory kill waits for confirmation in both languages",
                   all(f"PASS: {lang} memory diagnosis makes no promise before consent" in lines
                       for lang in ("en", "zh-Hans")))
+            check("candidate explanations run before consent in both languages",
+                  all(f"PASS: {lang} pending {rule} explains the option without committing to it" in lines
+                      for lang in ("en", "zh-Hans")
+                      for rule in ("pool-split-exhausted", "mfplay-dll-optin", "bgfx-opengl-no-context",
+                                   "swap-8gb-memory-kill-sure", "swap-16gb-memory-kill-sure")))
 
 # ---- 2. off path
 check("the switch is a UserDefaults bool, off while absent", 'static let key = "madeira.autotune.ask"' in ask
@@ -135,7 +141,7 @@ check("the result and pending prompt share a renderer without rewriting complete
       ordered(glue, "struct AutoTuneOffer: Equatable {", "var message: String {",
               "return message(waitingForApproval: false)", "func message(waitingForApproval: Bool)",
               'copy.deckText("下次启动将尝试 ", "The next start tries: ")', 'text += c.joined(separator: "; ") + "."',
-              'if let reason = candidateExplanation(copy) { text += " " + reason }',
+              'if let reason = candidateExplanation(copy, pending: pending) { text += " " + reason }',
               'copy.deckText(" 请重启 GLaDiOS 后再试。", " Restart GLaDiOS and play again.")')
       and "offer.message(waitingForApproval: asks(offer))" in ask)
 
