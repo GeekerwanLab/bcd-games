@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Preserve EA repairs on resume and retry.
 
 import Combine
 import Foundation
@@ -143,8 +144,10 @@ extension BCDLiveStore {
         guard EALibrary.enabled, let game = Self.eaGame(id) else { return false }
         let ea = EALibrary.shared
         switch action {
-        case .install, .update, .resume:
+        case .install, .update:
             ea.install(game)
+        case .resume:
+            if ea.downloads[game]?.kind == .repair { ea.repair(game) } else { ea.install(game) }
         case .repair:
             ea.repair(game)
         case .uninstall:
