@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: refresh waiting pages and report the launch check's limitations.
 
 import Foundation
 
@@ -24,43 +25,53 @@ import Foundation
         var complete: Bool
     }
     private var scans: [String: Scan] = [:]
-    private var running: Set<String> = []
+    private var running: [String: [ObjectIdentifier: () -> Void]] = [:]
 
-    /// The note for a game's page, or nil (nothing missing, not scanned yet, or the check is off). `changed` runs on the main thread when a
-    /// scan that was started by this call has finished.
-    func note(for entry: LibraryEntry, changed: @escaping () -> Void) -> String? {
-        guard Self.enabled, let root = BCDGraphicsDefaults.folder(of: entry) else { return nil }
-        let signature = BCDGraphicsDefaults.folderSignature(root, target: LibraryModel.drive.appendingPathComponent(entry.launchRelativePath))
+    /// The shared backend can be rebound before a scan finishes. Keep the scan for other pages.
+    func stopObserving(_ page: BCDGameDetailBackend) {
+        let id = ObjectIdentifier(page)
+        for path in running.keys { running[path]?.removeValue(forKey: id) }
+    }
+
+    /// Play and Help use the same snapshot. Only an outstanding scan leaves Help waiting.
+    struct Status {
+        var note: String?
+        var checked = true
+        var limitation: BCDReadiness.Limitation?
+    }
+
+    func status(for entry: LibraryEntry, page: BCDGameDetailBackend) -> Status {
+        guard Self.enabled else { return Status(limitation: .disabled) }
+        guard let root = BCDGraphicsDefaults.folder(of: entry) else { return Status(limitation: .unavailable) }
+        let target = LibraryModel.drive.appendingPathComponent(entry.launchRelativePath)
+        let signature = BCDGraphicsDefaults.folderSignature(root, target: target)
         if let scan = scans[root.path], scan.signature == signature {
-            return BCDReadiness.note(BCDReadiness.evaluate(modules: scan.modules, files: scan.files, provided: Self.provided(), complete: scan.complete,
-                                                           mainFile: Self.mainFile(entry), mainPath: entry.launchRelativePath, steamAppID: entry.steamAppID))
+            let note = BCDReadiness.note(BCDReadiness.evaluate(modules: scan.modules, files: scan.files, provided: Self.provided(), complete: scan.complete,
+                                                              mainFile: Self.mainFile(entry), mainPath: entry.launchRelativePath, steamAppID: entry.steamAppID))
+            return Status(note: note, limitation: scan.complete ? nil : .partial)
         }
-        guard !running.contains(root.path) else { return nil }
-        running.insert(root.path)
+        // A menu can start a scan without a page. Later reads join it once per open page.
+        let inFlight = running[root.path] != nil
+        running[root.path, default: [:]][ObjectIdentifier(page)] = page.onChange
+        guard !inFlight else { return Status(checked: false) }
         let steamAppID = entry.steamAppID, title = entry.title, main = Self.mainFile(entry), mainPath = entry.launchRelativePath
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = BCDReadiness.scan(root)
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.running.remove(root.path)
+                    guard let self, let callbacks = self.running.removeValue(forKey: root.path) else { return }
+                    // A reload can immediately request a new scan if the folder or selected program changed.
+                    defer { for changed in callbacks.values { changed() } }
+                    guard BCDGraphicsDefaults.folderSignature(root, target: target) == signature else { return }
                     self.scans[root.path] = Scan(signature: signature, modules: result.modules, files: result.files, complete: result.complete)
                     let findings = BCDReadiness.evaluate(modules: result.modules, files: result.files, provided: Self.provided(),
                                                          complete: result.complete, mainFile: main, mainPath: mainPath, steamAppID: steamAppID)
                     LogStore.shared.log(BCDReadiness.logLine(game: title, modules: result.modules.count, findings: findings)
                                         + (result.complete ? "" : " (the scan stopped at its limit)"))
-                    if !findings.isEmpty { changed() }
                 }
             }
         }
-        return nil
-    }
-
-    /// Whether the check has an answer for this game (also true when there is nothing to check: no folder, or the check is off).
-    func checked(_ entry: LibraryEntry) -> Bool {
-        guard Self.enabled, let root = BCDGraphicsDefaults.folder(of: entry) else { return true }
-        let signature = BCDGraphicsDefaults.folderSignature(root, target: LibraryModel.drive.appendingPathComponent(entry.launchRelativePath))
-        return scans[root.path]?.signature == signature
+        return Status(checked: false)
     }
 
     /// What this device has right now.

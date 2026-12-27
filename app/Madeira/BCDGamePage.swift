@@ -7,6 +7,7 @@
 // Modified 2026-12-17: resolve Workshop App IDs the same way as Mods, including preview games.
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Portions copyright 2026 creeper4004: colour profiles and Settings > Appearance, from thebcd69/bcd-games pull request #27; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+// Modified 2026-12-27 for GLaDiOS: localize the launch check status and note separately.
 
 import Combine
 import Foundation
@@ -2144,6 +2145,7 @@ struct BCDGameRow: Identifiable {
     var symbol: String? = nil
     var value: String? = nil
     var detail: String? = nil
+    var detailNote: String? = nil
     var changed = false
     var tone = Tone.normal
     /// A switch: on or off.
@@ -2577,7 +2579,13 @@ private struct BCDGameOptionsList: View {
             row.chevron = true
             row.run = { show(.setting(id), nil) }
         case .info:
-            row.detail = [setting.value, setting.note].compactMap { $0 }.joined(separator: "\n")
+            if id == BCDGameHelp.ready {
+                // The display dictionary has separate entries for the status and its explanation.
+                row.detail = setting.value
+                row.detailNote = setting.note
+            } else {
+                row.detail = [setting.value, setting.note].compactMap { $0 }.joined(separator: "\n")
+            }
             row.still = true
         case .action:
             row.run = { model.request(.set(id, "run")) }
@@ -2909,6 +2917,12 @@ private struct BCDGameRowView: View {
         Text(value).font(BCDStyle.body(14))
             .foregroundStyle(row.tone == .warning ? BCDGameColors.amber : BCDStyle.textSoft)
     }
+
+    private func detailText(_ detail: String) -> Text {
+        guard let note = row.detailNote else { return Text(detail) }
+        return Text("\(Text(detail))\n\(Text(note))")
+    }
+
     @ViewBuilder private var changeMark: some View {
         if row.changed { Circle().fill(BCDStyle.lavender).frame(width: 7, height: 7).accessibilityLabel("已修改") }
     }
@@ -2958,7 +2972,7 @@ private struct BCDGameRowView: View {
                 }
             }
             if let detail = row.detail, !detail.isEmpty {
-                Text(detail).font(BCDStyle.body(13))
+                detailText(detail).font(BCDStyle.body(13))
                     .foregroundStyle(row.tone == .warning ? BCDGameColors.amber : BCDStyle.textSoft)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, row.symbol == nil ? 0 : 36)

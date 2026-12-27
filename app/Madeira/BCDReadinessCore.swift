@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: share launch check limitations with Help.
 
 import Foundation
 
@@ -50,6 +51,9 @@ struct BCDReadinessFinding: Equatable, Identifiable {
 }
 
 enum BCDReadiness {
+    /// Why a finished request cannot confirm that the game has everything it needs.
+    enum Limitation: Equatable { case disabled, unavailable, partial }
+
     /// The most the page shows: the first one or two, most useful first.
     static let maxShown = 2
 

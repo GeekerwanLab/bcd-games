@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: distinguish partial and unavailable launch checks.
 
 import Foundation
 
@@ -29,6 +30,7 @@ struct BCDHelpState: Equatable {
     /// The launch check's note, or nil when nothing is missing (or the check has not finished).
     var readiness: String?
     var readinessChecked = false
+    var readinessLimitation: BCDReadiness.Limitation?
 }
 
 enum BCDGameHelp {
@@ -59,12 +61,23 @@ enum BCDGameHelp {
         return "Debug run, feedback"
     }
 
+    private static func readinessValue(_ s: BCDHelpState) -> String {
+        guard s.readinessChecked else { return "Looking…" }
+        if s.readiness != nil { return "See below" }
+        switch s.readinessLimitation {
+        case .disabled: return "Disabled"
+        case .unavailable: return "Not available"
+        case .partial: return "Partial"
+        case nil: return "Nothing missing"
+        }
+    }
+
     static func group(_ s: BCDHelpState) -> BCDGameSettingGroup {
         var rows: [BCDGameSetting] = []
 
         rows.append(BCDGameSetting(
             id: ready, title: "Launch check", kind: .info,
-            value: !s.readinessChecked ? "Looking…" : s.readiness == nil ? "Nothing missing" : "See below",
+            value: readinessValue(s),
             note: s.readiness ?? "GLaDiOS reads which Windows files the game's programs ask for and tells you here, and above Play, when this device does not have one yet. It changes nothing.",
             heading: "Before you play"))
 
