@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
-# Modified 2026-12-27 for GLaDiOS to cover Gecko progress, cancellation and current launcher wiring.
+# Modified 2026-12-27 for GLaDiOS to cover Gecko startup, progress, cancellation and current launcher wiring.
 """PC launchers in BCD's Library (Battle.net, EA app) and Wine Gecko for their installers
 (app/Madeira/BCDLaunchers.swift, BCDLauncherView.swift, BCDLauncherDownload.swift, BCDLaunchersLive.swift,
 BCDGecko.swift, BCDGeckoSection.swift; docs/BCD-UI-ARCHITECTURE.md).
@@ -284,6 +284,7 @@ else:
     print("SKIP: dlls/appwiz.cpl/addons.c is not in this checkout (wine/ not checked out; BCD_WINE_SRC names another copy): Gecko's pins are compared when it is")
 
 DRIVER = r'''
+import Combine
 import CryptoKit
 import Foundation
 
@@ -665,6 +666,45 @@ func touch(_ url: URL, _ data: Data = Data("x".utf8)) {
         let small = [BCDGeckoPin.Package(arch: "x86", file: "wine-gecko-test-x86.msi", url: URL(string: "https://dl.winehq.org/wine/wine-gecko/test/a.msi")!, sha256: sha(bodyA), bytes: Int64(bodyA.count)),
                      BCDGeckoPin.Package(arch: "x86_64", file: "wine-gecko-test-x86_64.msi", url: URL(string: "https://dl.winehq.org/wine/wine-gecko/test/b.msi")!, sha256: sha(bodyB), bytes: Int64(bodyB.count))]
         let routeA = "dl.winehq.org/wine/wine-gecko/test/a.msi"
+        // Keep the response finite on the old implementation, where Cancel before startup could be lost.
+        Mock.routes[routeA] = (503, Data(), [:])
+        let settingsRoot = tempFolder("gecko-settings")
+        defer { try? FileManager.default.removeItem(at: settingsRoot) }
+        let settings = BCDGeckoModel(root: settingsRoot, packages: [small[0]])
+        settings.configuration = Mock.configuration()
+        var errors: [String] = []
+        let observation = settings.$lastError.compactMap { $0 }.sink { errors.append($0) }
+        defer { observation.cancel() }
+        let requests = Mock.seen.count
+        settings.install()
+        check(settings.busy, "Gecko model: Settings reserves the download before returning")
+        settings.cancel()
+        do { try await settings.ensure(); check(false, "Gecko model: an early cancellation reaches the joiner") }
+        catch { check((error as? BCDLauncherError) == .cancelled, "Gecko model: joining does not restart a cancelled task") }
+        check(!settings.busy && settings.state == .missing && Mock.seen.count == requests,
+              "Gecko model: immediate cancellation finishes without a request")
+        errors.removeAll()
+        settings.install()
+        settings.install()
+        let expected = BCDLauncherError.http(503, company: "WineHQ")
+        do { try await settings.ensure(); check(false, "Gecko model: a shared failure reaches the joiner") }
+        catch { check((error as? BCDLauncherError) == expected, "Gecko model: the original download error reaches the joiner") }
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        check(!settings.busy && settings.state == .missing && errors == [expected.errorDescription!] && Mock.seen.count == requests + 1,
+              "Gecko model: two Settings actions in one turn produce one request and one error")
+        Mock.routes[routeA] = (200, bodyA, [:])
+        let cached = BCDGeckoFiles.cacheFolder(settingsRoot).appendingPathComponent("marker")
+        touch(cached)
+        settings.install()
+        settings.remove()
+        check(settings.busy && FileManager.default.fileExists(atPath: cached.path),
+              "Gecko model: retry prevents immediate removal")
+        let joined = Reported()
+        do { try await settings.ensure { joined.add($0, $1) } }
+        catch { check(false, "Gecko model: the retry worked", "\(error)") }
+        check(settings.isReady && !settings.busy && settings.lastError == nil && joined.values.last?.0 == Int64(bodyA.count),
+              "Gecko model: a retry reports progress to an immediate joiner")
+
         Mock.routes[routeA] = (200, bodyA, ["X-Mock-Pause": "half"])
         Mock.routes["dl.winehq.org/wine/wine-gecko/test/b.msi"] = (200, bodyB, [:])
         let root2 = tempFolder("gecko2")

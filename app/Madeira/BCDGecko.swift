@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
-// Modified 2026-12-27 for GLaDiOS to throttle and order download progress.
+// Modified 2026-12-27 for GLaDiOS to reserve shared downloads at startup and throttle page progress.
 
 import CryptoKit
 import Foundation
@@ -131,6 +131,8 @@ enum BCDGeckoState: Equatable {
     /// Where the log lines go ([gecko]: sizes, hosts, reasons; never an address with a path).
     var log: (String) -> Void = { _ in }
     private var current: Task<Void, Error>?
+    /// The first ensure before the transfer starts supplies progress. Later callers only wait for the result.
+    private var firstProgress: (@Sendable (Int64, Int64) -> Void)?
     private var control = BCDLauncherDownloadControl()
 
     init(root: URL, packages: [BCDGeckoPin.Package] = BCDGeckoPin.packages) {
@@ -160,11 +162,8 @@ enum BCDGeckoState: Equatable {
     /// Settings' Download button: the same download, with its outcome in `state` and `lastError`.
     func install() {
         guard !busy else { return }
+        current = download(fromSettings: true)
         lastError = nil
-        Task { [weak self] in
-            do { try await self?.ensure() }
-            catch { self?.failed(error) }
-        }
     }
 
     func cancel() {
@@ -184,12 +183,32 @@ enum BCDGeckoState: Equatable {
     /// only then. Already there: returns at once. While Settings' download runs, a second caller joins it.
     /// `progress` gets the bytes of both files so far and in all.
     func ensure(progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }) async throws {
-        if let running = current { try await running.value; return }
-        if isReady { refresh(); return }
-        let task = Task { try await self.run(progress) }
-        current = task
-        defer { current = nil; refresh() }
-        try await task.value
+        if current == nil {
+            if isReady { refresh(); return }
+            current = download(fromSettings: false)
+        }
+        if firstProgress == nil { firstProgress = progress }
+        try await current?.value
+    }
+
+    private func download(fromSettings: Bool) -> Task<Void, Error> {
+        Task {
+            do {
+                defer {
+                    current = nil
+                    firstProgress = nil
+                    refresh()
+                }
+                if Task.isCancelled { throw BCDLauncherError.cancelled }
+                if fromSettings && isReady { return }
+                let report = firstProgress ?? { _, _ in }
+                firstProgress = report
+                try await run(report)
+            } catch {
+                if fromSettings { failed(error) }
+                throw error
+            }
+        }
     }
 
     private func run(_ progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
