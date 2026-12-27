@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Check platform-specific DLC requests with the existing mixed depot fixture.
 // Steam DLC rules (app/Madeira/BCDSteamDLC/BCDSteamDLC.swift), compiled and run by tests/host/check-steam-dlc.py with
 // SteamAppInfo.swift, SteamKeyValues.swift, SteamInstall.swift, AppManifestWriter.swift and the VDF parser of
 // SteamLibraryFetcher.swift. Fixtures are synthetic: no Steam, no network.
@@ -82,6 +83,16 @@ let subset = SteamDLC.request(app: base, wanted: [2002], installed: [:], ownedAp
 check("a first install takes exactly the subset the player chose in the chooser (2001 is owned and listed, but not chosen)",
       subset.selected == [2002] && subset.extraDepots.isEmpty && subset.removed.isEmpty && subset.carried.isEmpty
         && ids(base.installDepots(including: subset.selected)) == [1001, 1002, 2021], "\(subset)")
+let mac = base.deckMacWithDLC
+let macRequest = SteamDLC.request(app: mac, wanted: [2001, 2003], installed: [:], ownedApps: owned, os: "macos")
+check("the same choice takes only its platform's DLC",
+      SteamDLC.request(app: base, wanted: [2001, 2003], installed: [:], ownedApps: owned).selected == [2001]
+        && macRequest.selected == [2003] && ids(mac.depots).sorted() == [1004, 2031])
+check("the Mac base depot gains only the selected Mac DLC",
+      ids(mac.installDepots(including: macRequest.selected, os: "macos", language: mac.deckMacProduct.depotLanguage)) == [1004, 2031])
+let macNone = SteamDLC.request(app: mac, wanted: [], installed: [:], ownedApps: owned, os: "macos")
+check("clearing the Mac selection leaves only the base depot",
+      macNone.selected.isEmpty && ids(mac.installDepots(including: macNone.selected, os: "macos")) == [1004])
 check("the subset can be one DLC of many, or all of them",
       SteamDLC.request(app: base, wanted: [2001], installed: [:], ownedApps: owned).selected == [2001]
         && SteamDLC.request(app: base, wanted: [2001, 2002, 2007], installed: [:], ownedApps: owned).selected == [2001, 2002, 2007])
