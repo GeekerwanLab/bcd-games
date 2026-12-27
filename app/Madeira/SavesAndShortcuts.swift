@@ -1,6 +1,7 @@
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
+// Modified 2026-12-27 for GLaDiOS to preserve redirected save roots, report read errors and isolate exports.
 //
 // Two things players of other Windows game launchers expect:
 //
@@ -14,6 +15,7 @@
 //   details copies the link; the Shortcuts app turns it into a Home Screen icon.
 
 import Foundation
+import Darwin
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -228,35 +230,97 @@ enum SaveBackup {
     /// drive_c ("users/<name>/Documents/..."), which is where restore puts them.
     static func backup() throws -> BackupResult {
         let fm = FileManager.default
-        let drive = LibraryModel.drive
-        let users = drive.appendingPathComponent("users", isDirectory: true)
-        guard fm.fileExists(atPath: users.path) else { throw LibraryError.message("尚未设置 Windows 驱动器。") }
-        let out = fm.temporaryDirectory.appendingPathComponent("GLaDiOS-saves-\(BCDFormat.fileStamp(Date(), seconds: false)).zip")
-        try? fm.removeItem(at: out)
-        let zip = try SaveZipWriter(url: out)
+        let drive = LibraryModel.drive.resolvingSymlinksInPath()
+        // Windows profiles and their configured save roots may be redirected.
+        // Only enter a real directory below this drive, on the same volume.
+        func configuredDirectory(_ url: URL) throws -> URL? {
+            let type: FileAttributeType?
+            do {
+                type = try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+            } catch CocoaError.fileReadNoSuchFile {
+                return nil
+            }
+            guard type == .typeSymbolicLink else { return type == .typeDirectory ? url : nil }
+            let target = url.resolvingSymlinksInPath()
+            let info = [NSFilePathErrorKey: url.path]
+            guard target.path != url.path else { throw CocoaError(.fileReadUnknown, userInfo: info) }
+            guard target.path.hasPrefix(drive.path + "/"), !url.path.hasPrefix(target.path + "/") else {
+                throw CocoaError(.fileReadNoPermission, userInfo: info)
+            }
+            let attributes = try fm.attributesOfItem(atPath: target.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw CocoaError(.fileReadUnknown, userInfo: info)
+            }
+            guard let volume = attributes[.systemNumber] as? NSNumber,
+                  volume == (try fm.attributesOfItem(atPath: drive.path)[.systemNumber] as? NSNumber) else {
+                throw CocoaError(.fileReadNoPermission, userInfo: info)
+            }
+            return target
+        }
+        guard let users = try configuredDirectory(drive.appendingPathComponent("users", isDirectory: true))
+        else { throw LibraryError.message("尚未设置 Windows 驱动器。") }
+        let directory = fm.temporaryDirectory
+        let stem = "GLaDiOS-saves-\(BCDFormat.fileStamp(Date(), seconds: false))"
+        let partial = directory.appendingPathComponent(".partial-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: partial) }
+        let zip = try SaveZipWriter(url: partial)
         var leftOut = 0
-        for user in (try? fm.contentsOfDirectory(atPath: users.path)) ?? [] {
-            for root in roots {
-                let base = "users/\(user)/\(root)"
-                let dir = drive.appendingPathComponent(base, isDirectory: true)
-                // Relative paths, so entry names never depend on how the
-                // container path is spelled (/var or /private/var).
-                guard let e = fm.enumerator(atPath: dir.path) else { continue }
-                while let rel = e.nextObject() as? String {
-                    let type = e.fileAttributes?[.type] as? FileAttributeType
-                    if type == .typeDirectory {
-                        if skipped.contains((rel as NSString).lastPathComponent.lowercased()) { e.skipDescendants() }
-                        continue
+        func visit(_ dir: URL, base: String) throws {
+            let path = dir.path
+            for rel in try fm.contentsOfDirectory(atPath: path) {
+                let attributes = try fm.attributesOfItem(atPath: path + "/" + rel)
+                let type = attributes[.type] as? FileAttributeType
+                if type == .typeDirectory {
+                    if !skipped.contains(rel.lowercased()) {
+                        try visit(dir.appendingPathComponent(rel, isDirectory: true), base: base + "/" + rel)
                     }
-                    guard type == .typeRegular else { continue }   // links are not followed
-                    let size = (e.fileAttributes?[.size] as? NSNumber)?.intValue ?? 0
+                } else if type == .typeRegular {
+                    let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
                     if size > maxFile || zip.offset + UInt64(size) > maxTotal || zip.count >= SaveZipWriter.maxEntries { leftOut += 1; continue }
-                    guard let data = try? Data(contentsOf: dir.appendingPathComponent(rel)) else { continue }
+                    let data = try Data(contentsOf: dir.appendingPathComponent(rel))
                     try zip.add(name: base + "/" + rel, data: data)
                 }
             }
         }
+        // Prefer the ordinary Windows path when a link aliases an existing
+        // root. Independent redirects keep their logical users/... ZIP path.
+        var covered = Set<String>()
+        var selected: [(dir: URL, base: String, redirected: Bool)] = []
+        for user in try fm.contentsOfDirectory(atPath: users.path) {
+            let profile = users.appendingPathComponent(user, isDirectory: true)
+            guard let home = try configuredDirectory(profile) else { continue }
+            nextRoot: for root in roots {
+                var dir = home
+                for part in root.split(separator: "/") {
+                    let child = dir.appendingPathComponent(String(part), isDirectory: true)
+                    guard let folder = try configuredDirectory(child) else { continue nextRoot }
+                    dir = folder
+                }
+                let base = "users/\(user)/\(root)"
+                let redirected = dir.path != profile.appendingPathComponent(root, isDirectory: true).path
+                if !redirected { covered.insert(dir.path) }
+                selected.append((dir, base, redirected))
+            }
+        }
+        for item in selected {
+            if item.redirected && !covered.insert(item.dir.path).inserted { continue }
+            try visit(item.dir, base: item.base)
+        }
         try zip.finish()
+        // Settings and game details can export simultaneously. Claim each
+        // name atomically so neither share can replace the other's file.
+        func publish(to url: URL) throws {
+            guard renamex_np(partial.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        var out = directory.appendingPathComponent(stem + ".zip")
+        do {
+            try publish(to: out)
+        } catch POSIXError.EEXIST {
+            out = directory.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(8)).zip")
+            try publish(to: out)
+        }
         LogStore.shared.log("[saves] backup: \(zip.count) files, \(zip.offset) bytes, \(leftOut) left out")
         return BackupResult(url: out, files: zip.count, bytes: zip.offset, leftOut: leftOut)
     }
