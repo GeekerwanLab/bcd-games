@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS: link the cached guidance helper used by AutoTuneCore.
 """The log scanner's pair filter (build 657; app/Madeira/AutoTuneCore.swift, AutoTuneLogScanner).
 
 Auto-tune reads the last session's log when the next one starts: every line against every signal of every rule (about 1,600
@@ -79,6 +80,7 @@ if swiftc:
         exe = str(pathlib.Path(tmp) / "scanfilter")
         b = subprocess.run([swiftc, "-O", "-parse-as-library", "-swift-version", "5", "-o", exe,
                             str(R / "app/Madeira/AutoTuneCore.swift"), str(R / "app/Madeira/AutoTuneRules.generated.swift"),
+                            str(R / "app/GLaDiOS/Core/DeckProductText.swift"),
                             str(R / "tests/host/autotune_scan_filter.swift")], capture_output=True, text=True)
         check("the scanner and the comparison build on the host", b.returncode == 0, b.stderr[-3000:])
         if b.returncode == 0:
