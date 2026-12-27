@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS: match the current title in the existing update completion check.
 """GOG's owned DLC, updates and repair in BCD (build 632; app/Madeira/BCDGOG/BCDGOGUpdate.swift, BCDGOGContent.swift, BCDGOG.swift).
 
 DLC the account owns installs with the game (its depots, in the game's language, its chunks served by its own product). An installed game's
@@ -93,7 +94,7 @@ check("requested[key.id] == nil, (pending(key.id)?.kind ?? .install) == .install
 finish = section(g, "    func finish(_ plan: BCDContentPlan, stage: URL) async throws {", "\n    }\n\n    func cancelled")
 check("BCDGOGInstall.finishUpdate(plan, info: info, stage: stage, record: old)" in finish and "requested[id] = nil" in finish and "GOGSetup.forget(" in finish, "finish: an update or a repair merges and records; the job is forgotten")
 check("requested[key.id] = nil" in section(g, "    func cancelled(_ key: BCDContentKey) {"), "cancel forgets the job's kind and leaves the installed game as it is")
-check("job.progress.phase == .finishing" in g and "BCD is finishing this game's update" in g, "Play waits for the short step that puts an update's files in place")
+check("job.progress.phase == .finishing" in g and "GLaDiOS is finishing this game's update" in g, "Play waits for the short step that puts an update's files in place")
 check("kind != .install, let record, let folder = record.hostFolder" in plan and "queue.planning(key, done: done, of: total)" in plan, "a repair reports how far it has read")
 q = (CONTENT / "BCDContentQueue.swift").read_text()
 check("func planning(_ key: BCDContentKey, done: Int64, of total: Int64) {\n        update(key, BCDContentProgress(phase: .verifying" in q, "the queue shows a driver's planning progress, nothing else changed")

@@ -3,6 +3,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 
+// Modified 2026-12-27 for GLaDiOS: refresh legacy GOG update and repair plans on resume.
 import Combine
 import Foundation
 
@@ -472,7 +473,8 @@ import Foundation
         let record = installs[id]
         let kind: BCDGOGJobKind = record == nil ? .install : self.kind(id)
         let build = try await BCDGOGContent.newest(id, fetch: fetch)
-        if let stored, stored.version == build.id, let info = pending(id), (info.kind ?? .install) == kind { return stored }
+        if let stored, stored.version == build.id, let info = pending(id),
+           (info.kind ?? .install) == kind, info.matches(stored) { return stored }
         let title = product(id)?.title ?? queue.job(key)?.title ?? "GOG 游戏"
         // Owned DLC comes with the game; an update or a repair must have GOG's list (see BCDGOGContent.owned), and with DLC off keeps
         // the DLC the game already has.
@@ -484,9 +486,11 @@ import Foundation
             current = BCDGOGContent.Current(kind: kind, folder: folder, oldDepots: record.depots, language: record.language,
                                             report: { done, total in Task { @MainActor in queue.planning(key, done: done, of: total) } })
         }
-        let made = try await BCDGOGContent.plan(key, title: title, build: build, preferred: Locale.preferredLanguages,
+        var made = try await BCDGOGContent.plan(key, title: title, build: build, preferred: Locale.preferredLanguages,
                                                 containers: Self.containers, redistributables: Self.redistributables,
                                                 hasMsiexec: DockInstallers.bundleHasMsiexec, ownedDLC: dlc, current: current, fetch: fetch)
+        try Task.checkCancellation()
+        made.info.plannedIdentity = made.plan.identity
         try savePending(made.info)
         return made.plan
     }
@@ -515,7 +519,7 @@ import Foundation
 
     func finish(_ plan: BCDContentPlan, stage: URL) async throws {
         let id = plan.key.id
-        guard let info = pending(id) else { throw BCDGOGError.badReply("pending") }
+        guard let info = pending(id), info.matches(plan) else { throw BCDGOGError.badReply("pending") }
         if let old = installs[id], (info.kind ?? .install) != .install {
             var record = try await Task.detached(priority: .utility) {
                 try BCDGOGInstall.finishUpdate(plan, info: info, stage: stage, record: old).record
