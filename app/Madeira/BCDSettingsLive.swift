@@ -5,6 +5,7 @@
 // Portions copyright 2026 sky9662: touch acceleration from bcd-games #72, GPL-3.0-only, adapted by BCD on 2026-12-02.
 
 // Modified by BCD on 2026-12-03 for the selected interface appearance.
+// Modified 2026-12-27 for GLaDiOS to keep storage measurements current.
 
 import SwiftUI
 import UIKit
@@ -23,8 +24,9 @@ import Network
 
 extension BCDSettingsBackends {
     static func make() -> BCDSettingsBackends {
-        BCDSettingsBackends(memory: BCDMemoryLive(), graphics: BCDGraphicsLive(), controls: BCDControlsLive(),
-                            storage: BCDStorageLive(), dotNet: BCDDotNetLive(), logs: BCDLogsLive(), feedback: BCDFeedbackLive(),
+        let dotNet = BCDDotNetLive()
+        return BCDSettingsBackends(memory: BCDMemoryLive(), graphics: BCDGraphicsLive(), controls: BCDControlsLive(),
+                            storage: BCDStorageLive(dotNet: dotNet), dotNet: dotNet, logs: BCDLogsLive(), feedback: BCDFeedbackLive(),
                             allSettings: BCDAllSettingsLive(), about: BCDAboutLive(), developer: BCDDeveloperLive(),
                             vcRuntime: BCDVCRuntimeLive(), gecko: BCDGeckoLive(),
                             vcRuntime32: BCDVCRuntimeLive(runtime: .x86, name: "32-bit MFC"),
@@ -626,14 +628,17 @@ struct BCDTouchEditorHost: View {
     var externalDrives: [BCDExternalDrive] {
         let drives = ExternalDrives.shared
         return drives.folders.map { folder in
-            let connected = drives.mounted[folder.id] != nil   // opened this run; no disk read on the main thread
-            return BCDExternalDrive(id: folder.id.uuidString, letter: folder.letter.uppercased(), name: folder.name, connected: connected,
-                                    free: connected ? externalSpace[folder.id]?.free ?? nil : nil,
-                                    total: connected ? externalSpace[folder.id]?.total ?? nil : nil)
+            let root = drives.mounted[folder.id]
+            let measured = externalSpace[folder.id]
+            // Reopening a registration can keep the ID and change its URL.
+            let space = measured?.root == root ? measured : nil
+            return BCDExternalDrive(id: folder.id.uuidString, letter: folder.letter.uppercased(), name: folder.name,
+                                    connected: root != nil, free: space?.free, total: space?.total)
         }
     }
     /// The drives' free and total room, measured off the main thread by refresh().
-    @Published private var externalSpace: [UUID: (free: Int64?, total: Int64?)] = [:]
+    @Published private var externalSpace: [UUID: (root: URL, free: Int64?, total: Int64?)] = [:]
+    private var spaceRequest = 0
 
     var steamInstallDrive: String { ExternalDrives.shared.steamInstallFolder?.id.uuidString ?? "" }
     fileprivate static let prefixTools = BCDPrefixToolsLive.shared
@@ -759,7 +764,7 @@ struct BCDTouchEditorHost: View {
     private var bag = Set<AnyCancellable>()
     @Published private(set) var deviceFree: Int64?
     @Published private(set) var deviceTotal: Int64?
-    @Published private var monoBytes: Int64?
+    private let dotNet: BCDDotNetLive
     @Published private(set) var savesBusy = false
     @Published private(set) var savesMessage: String?
     @Published private(set) var addingGames = false
@@ -770,7 +775,9 @@ struct BCDTouchEditorHost: View {
     @Published private(set) var driveFoldersMessage: String?
     private var scanToken = 0
 
-    init() {
+    init(dotNet: BCDDotNetLive) {
+        self.dotNet = dotNet
+        dotNet.$installedBytes.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
         model.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
         ExternalDrives.shared.objectWillChange.receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
@@ -779,7 +786,7 @@ struct BCDTouchEditorHost: View {
     var items: [BCDStorageItem] {
         var list = StorageModel.items.map { BCDStorageItem(id: $0.id, name: $0.title, bytes: model.sizes[$0.id], clearable: $0.deletable) }
         if WineMonoModel.downloaded {
-            list.insert(BCDStorageItem(id: "mono", name: "Wine Mono", bytes: monoBytes, clearable: false), at: max(0, list.count - 1))
+            list.insert(BCDStorageItem(id: "mono", name: "Wine Mono", bytes: dotNet.installedBytes, clearable: false), at: max(0, list.count - 1))
         }
         return list
     }
@@ -789,12 +796,19 @@ struct BCDTouchEditorHost: View {
     func refresh() {
         model.refresh()
         refreshDriveFolders()
-        let open = ExternalDrives.shared.folders.compactMap { folder in ExternalDrives.shared.mounted[folder.id].map { (folder.id, $0) } }
+        spaceRequest += 1
+        let request = spaceRequest
+        let open = ExternalDrives.shared.mounted
+        let retained = externalSpace.filter { open[$0.key] == $0.value.root }
+        if retained.count != externalSpace.count { externalSpace = retained }
         if !open.isEmpty {
-            DispatchQueue.global(qos: .utility).async {
-                var space: [UUID: (free: Int64?, total: Int64?)] = [:]
-                for (id, root) in open { space[id] = (root.freeSpace, root.volumeTotal) }
-                DispatchQueue.main.async { [weak self] in self?.externalSpace = space }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard self != nil else { return }
+                let space = open.mapValues { (root: $0, free: $0.freeSpace, total: $0.volumeTotal) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.spaceRequest == request, open == ExternalDrives.shared.mounted else { return }
+                    self.externalSpace = space
+                }
             }
         }
         let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey]
@@ -802,12 +816,7 @@ struct BCDTouchEditorHost: View {
             deviceFree = values.volumeAvailableCapacityForImportantUsage
             deviceTotal = values.volumeTotalCapacity.map { Int64($0) }
         }
-        guard WineMonoModel.downloaded else { monoBytes = nil; return }
-        let runtime = WineMonoModel.runtime
-        DispatchQueue.global(qos: .utility).async {
-            let bytes = StorageModel.size(of: runtime)
-            DispatchQueue.main.async { [weak self] in self?.monoBytes = bytes }
-        }
+        dotNet.measure()
     }
 
     func clear(_ id: String) {
@@ -999,9 +1008,12 @@ struct BCDTouchEditorHost: View {
     private let mono = WineMonoModel.shared
     private var bag = Set<AnyCancellable>()
     @Published private(set) var installedBytes: Int64?
+    private var measuredRuntime: URL?
+    private var sizeRequest: UUID?
 
     init() {
         mono.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        mono.$installed.removeDuplicates().dropFirst().sink { [weak self] _ in self?.measure() }.store(in: &bag)
     }
 
     var state: BCDMonoState {
@@ -1030,12 +1042,25 @@ struct BCDTouchEditorHost: View {
         measure()
     }
 
-    private func measure() {
-        guard WineMonoModel.downloaded else { installedBytes = nil; return }
-        let runtime = WineMonoModel.runtime
-        DispatchQueue.global(qos: .utility).async {
+    // Storage and .NET share one traversal. Reinstalling can reuse the same URL.
+    fileprivate func measure() {
+        let runtime = WineMonoModel.downloaded ? WineMonoModel.runtime : nil
+        if runtime != measuredRuntime {
+            measuredRuntime = runtime
+            sizeRequest = nil
+            installedBytes = nil
+        }
+        guard let runtime, sizeRequest == nil else { return }
+        let request = UUID()
+        sizeRequest = request
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard self != nil else { return }
             let bytes = StorageModel.size(of: runtime)
-            DispatchQueue.main.async { [weak self] in self?.installedBytes = bytes }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.sizeRequest == request else { return }
+                self.sizeRequest = nil
+                self.installedBytes = WineMonoModel.downloaded && WineMonoModel.runtime == runtime ? bytes : nil
+            }
         }
     }
 }
