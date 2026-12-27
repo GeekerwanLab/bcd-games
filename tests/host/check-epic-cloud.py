@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS. Exercise controller ownership when an install or account changes.
 """Epic's cloud saves in BCD (build 632; app/Madeira/BCDEpic/EpicFormats.swift, EpicCloudSaves.swift, BCDEpicCloudCore.swift, BCDEpicCloud.swift).
 
 A cloud save is a snapshot (a manifest and the 1 MiB chunks it names) in the account's savesync folder for the game; an upload is a new snapshot and
@@ -22,6 +23,7 @@ Source checks (every host):
 Behaviour (swiftc; --require-swift makes its absence a failure): upstream's own driver (tests/host/epic-cloud/main.swift: the decision table, filters, save
 folder variables, chunk basics, a pack and a fetch through a directory standing in for the service) and BCD's (tests/host/epic-cloud/bcd_main.swift: the
 transport over BCD's session, the save rule, the record store, the page's differences, the build version's date from numbers, a whole sync in memory).
+  - tests/host/check-epic-cloud-runs.py runs the controller with a simulated account and reinstalls at suspended requests.
 With LEGENDARY_SRC set, tests/host/check-epic-cloud-legendary.py (upstream's) also reads and writes snapshots with Legendary itself.
 
   check-epic-cloud.py [--require-swift]
@@ -56,6 +58,11 @@ def code(text):
     return "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
 
 
+def header(text):
+    # GLaDiOS records modifications before the original attribution.
+    return re.sub(r"\A(?:// Modified \d{4}-\d{2}-\d{2} for GLaDiOS\. [^\n]+\n)+", "", text)
+
+
 def section(text, start, end="\n    }\n"):
     i = text.index(start)
     return text[i:text.index(end, i)]
@@ -71,16 +78,17 @@ FILES = {"EpicFormats.swift": "F5A", "EpicCloudSaves.swift": "F5B", "BCDEpicClou
 text = {name: (EPIC / name).read_text() for name in FILES}
 pbx = (R / "app/Madeira.xcodeproj/project.pbxproj").read_text()
 
-check(text["EpicFormats.swift"].startswith("// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright 2026 Akshay CM\n// Madeira Converter Exception: see LICENSE-EXCEPTION.md\n"),
+check(header(text["EpicFormats.swift"]).startswith("// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright 2026 Akshay CM\n// Madeira Converter Exception: see LICENSE-EXCEPTION.md\n"),
       "EpicFormats.swift: upstream Madeira's file as it came (its licence header and its author's line)")
 check("// Modified by BCD (thebcd69), 2026-11-05: the one message a person reads says BCD." in text["EpicFormats.swift"]
-      and "a format BCD cannot read yet" in text["EpicFormats.swift"] and "Madeira cannot" not in text["EpicFormats.swift"],
-      "EpicFormats.swift: BCD's one change (the message a person reads) is marked in its header")
+      and 'case .unsupported(let what): return "GLaDiOS 暂时无法读取这种游戏格式' in text["EpicFormats.swift"]
+      and "Madeira cannot" not in text["EpicFormats.swift"],
+      "EpicFormats.swift: the localized message retains the original adaptation notice")
 saves = text["EpicCloudSaves.swift"]
 check(saves.startswith("// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright 2026 GeekerwanLab\n// Madeira Converter Exception: see LICENSE-EXCEPTION.md\n")
       and "struct EpicCloudHTTP" not in saves,
       "EpicCloudSaves.swift: GeekerwanLab clean-room GPL-3.0-or-later + Converter Exception header, no URLSession transport")
-check(text["BCDEpicCloud.swift"].startswith("// SPDX-License-Identifier: GPL-3.0-or-later\n// Madeira Converter Exception: see LICENSE-EXCEPTION.md\n"
+check(header(text["BCDEpicCloud.swift"]).startswith("// SPDX-License-Identifier: GPL-3.0-or-later\n// Madeira Converter Exception: see LICENSE-EXCEPTION.md\n"
                                             "// Adapted by BCD (build 632) from upstream Madeira's EpicCloud.swift")
       and "// Copyright 2026 thebcd69 (BCD) for the adaptation.\n" in text["BCDEpicCloud.swift"][:700], "BCDEpicCloud.swift: upstream's header, the adaptation and BCD's copyright for it")
 check(text["BCDEpicCloudCore.swift"].startswith(MIXED_HEADER) and "Portions copyright 2026 Tabîrcă Nicolae-Eduard" in text["BCDEpicCloudCore.swift"][:600] and text["BCDGamePageLiveCloud.swift"].startswith(BCD_HEADER), "BCDEpicCloudCore.swift and BCDGamePageLiveCloud.swift: BCD's licence header, exactly")
@@ -109,17 +117,25 @@ check("api.transport.send(" in core and core.count("Authorization") == 0 and 'ur
 cloud = text["BCDEpicCloud.swift"]
 check('BCDEpic.flag("BCD_EPIC_CLOUD", entry: entry, fallback: false)' in cloud and 'BCDEpic.flag("BCD_EPIC_CLOUD_AUTO_UPLOAD", entry: entry, fallback: false)' in cloud,
       "both switches are off unless the game's own lines (then bcd.cfg's) say 1")
-check_fn = section(cloud, "    func check(_ app: String, automatic: Bool = true) async {", "\n    }\n\n    /// The Sync now")
-check(check_fn.index("Self.isOn(entry)") < check_fn.index("update(app)") and check_fn.index("Self.isOn(entry)") < check_fn.index("look(app)"),
-      "check(): nothing before the switch: no state, no network for a game whose cloud saves are off")
-check("guard let record = epic.installs[app], let entry = entry(of: record), Self.isOn(entry) else { return nil }" in cloud, "the context (every sync's start) is nil for a game whose switch is off")
+perform = section(cloud, "    private func perform(_ app: String,")
+check("Self.isOn(entry)" in perform and "update(app)" in perform and "look(run," in perform
+      and perform.index("Self.isOn(entry)") < perform.index("update(app)") < perform.index("look(run,"),
+      "a disabled game is rejected before state changes or service requests")
+for action in ("check", "syncNow", "resolve"):
+    check("await perform(app)" in section(cloud, "    func " + action + "(_ app: String"),
+          f"{action}: use the shared session and switch checks")
 check("guard let record = epic.installs[app], let entry = entry(of: record), Self.isOn(entry) else { continue }" in cloud, "the startup check skips every game whose switch is off")
 check(cloud.count("transport.writeTargets") == 0 and cloud.count("EpicCloudSaves.upload(") == 1, "the only write to Epic is one upload call")
 upload_users = [m.start() for m in re.finditer(r"await upload\(", cloud)]
 check(len(upload_users) == 3 and "case .upload where Self.autoUpload(looked.context.entry): await upload(app, looked)" in cloud
       and "case .upload: await upload(app, looked)" in cloud and "await upload(app, looked)\n            }" in cloud,
       "an upload happens only on the page's Sync now, on a conflict answered 'keep this device's', or with the game's auto-upload line")
-check("sessionRunning" in cloud and "context.generation == generation" in cloud and "func accountChanged()" in cloud and "func forget(_ app: String)" in cloud,
+check("!sessionRunning" in perform and "!sessionRunning" in section(cloud, "    private func validate(_ run:")
+      and "busy.removeAll()" in section(cloud, "    func accountChanged()")
+      and "stop(app)" in section(cloud, "    func forget(_ app: String)")
+      and all(re.search(r"validate: \{ \[self\] in\s+try validate\(looked\.context\.run\)",
+                        section(cloud, "    private func " + action + "(_ app: String"))
+              for action in ("download", "upload")),
       "a sync never runs with a game session, and stops before it writes when the account changed")
 driver = (EPIC / "BCDEpicDriver.swift").read_text()
 check("BCDEpicCloud.shared.isSyncing(app)" in section(driver, "    func playEntry(_ app: String) -> Result<LibraryEntry, BCDEpicPlayRefusal> {", "\n    }\n")
@@ -194,6 +210,8 @@ else:
             sys.stdout.write("".join("  " + l + "\n" for l in run.stdout.splitlines() if l.startswith(("PASS", "FAIL"))))
         check(run is not None and run.returncode == 0 and "ALL OK" in run.stdout, "BCD's Epic cloud checks pass",
               (build.stderr[-3000:] if run is None else run.stdout[-1500:] + run.stderr[-800:]))
+        runs = subprocess.run([sys.executable, str(R / "tests/host/check-epic-cloud-runs.py")])
+        check(runs.returncode == 0, "Epic sync controller ignores obsolete results")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
