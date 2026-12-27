@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
 // Modified 2026-12-27 for GLaDiOS to preserve redirected save roots, report read errors and isolate exports.
+// Modified 2026-12-27 for GLaDiOS to reject empty exports and preserve all 65,535 entries for Restore.
 //
 // Two things players of other Windows game launchers expect:
 //
@@ -49,10 +50,11 @@ final class ShortcutRouter: ObservableObject {
 
 // MARK: - Zip writing (stored)
 
-/// Uncompressed zip (saves are small, and many are compressed already). No
-/// zip64: the backup stops before 3.5 GB or 65,535 files.
+/// Uncompressed ZIP. The whole-drive backup keeps its size and file count
+/// limits. Only the final entry count can require ZIP64 end records.
 final class SaveZipWriter {
     static let maxEntries = 0xFFFF
+    var isFull: Bool { count >= Self.maxEntries }
     private let handle: FileHandle
     private var central = Data()
     private(set) var count = 0
@@ -65,8 +67,10 @@ final class SaveZipWriter {
 
     private static func le16(_ v: Int) -> Data { var x = UInt16(truncatingIfNeeded: v).littleEndian; return Data(bytes: &x, count: 2) }
     private static func le32(_ v: UInt32) -> Data { var x = v.littleEndian; return Data(bytes: &x, count: 4) }
+    private static func le64(_ v: UInt64) -> Data { var x = v.littleEndian; return Data(bytes: &x, count: 8) }
 
     func add(name: String, data: Data) throws {
+        guard !isFull else { throw CocoaError(.fileWriteUnknown) }
         let n = Data(name.utf8)
         let crc = data.withUnsafeBytes { raw -> UInt32 in
             UInt32(crc32(0, raw.bindMemory(to: Bytef.self).baseAddress, uInt(raw.count)))
@@ -94,6 +98,18 @@ final class SaveZipWriter {
 
     func finish() throws {
         var end = Data()
+        if count == 0xFFFF {
+            // Restore treats the classic 16-bit count as a ZIP64 marker here.
+            // Single disk, version 4.5, no extensible data or per-file changes.
+            end += Self.le32(0x0606_4b50); end += Self.le64(44)
+            end += Self.le16(45); end += Self.le16(45)
+            end += Self.le32(0); end += Self.le32(0)
+            end += Self.le64(UInt64(count)); end += Self.le64(UInt64(count))
+            end += Self.le64(UInt64(central.count)); end += Self.le64(offset)
+            // The locator points just past the central directory.
+            end += Self.le32(0x0706_4b50); end += Self.le32(0)
+            end += Self.le64(offset + UInt64(central.count)); end += Self.le32(1)
+        }
         end += Self.le32(0x0605_4b50); end += Self.le16(0); end += Self.le16(0)
         end += Self.le16(count); end += Self.le16(count)
         end += Self.le32(UInt32(central.count)); end += Self.le32(UInt32(offset)); end += Self.le16(0)
@@ -276,7 +292,7 @@ enum SaveBackup {
                     }
                 } else if type == .typeRegular {
                     let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
-                    if size > maxFile || zip.offset + UInt64(size) > maxTotal || zip.count >= SaveZipWriter.maxEntries { leftOut += 1; continue }
+                    if size > maxFile || zip.offset + UInt64(size) > maxTotal || zip.isFull { leftOut += 1; continue }
                     let data = try Data(contentsOf: dir.appendingPathComponent(rel))
                     try zip.add(name: base + "/" + rel, data: data)
                 }
@@ -305,6 +321,12 @@ enum SaveBackup {
         for item in selected {
             if item.redirected && !covered.insert(item.dir.path).inserted { continue }
             try visit(item.dir, base: item.base)
+        }
+        guard zip.count > 0 else {
+            let text = AutoTuneText()
+            throw LibraryError.message(leftOut == 0
+                ? text.deckText("没有可备份的存档。", "There are no save files to back up.")
+                : text.deckText("所有存档都超过了备份大小限制。", "All save files exceed the backup size limit."))
         }
         try zip.finish()
         // Settings and game details can export simultaneously. Claim each

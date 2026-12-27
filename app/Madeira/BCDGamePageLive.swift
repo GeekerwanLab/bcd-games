@@ -3,6 +3,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Modified 2026-12-27 for GLaDiOS: share the launch check with Help.
+// Modified 2026-12-27 for GLaDiOS to share the localized export summary with Settings.
 
 import Combine
 import Foundation
@@ -10,6 +11,13 @@ import ImageIO
 import Metal
 import SwiftUI
 import UniformTypeIdentifiers
+
+extension BCDSavesBackup {
+    init(_ backup: SaveBackup.BackupResult) {
+        self.init(file: backup.url, files: backup.files, bytes: Int64(clamping: backup.bytes),
+                  leftOut: backup.leftOut, chinese: AutoTuneText().chinese)
+    }
+}
 
 // The game page's engine side (BCDGamePage.swift, docs/BCD-UI-ARCHITECTURE.md): the only file of
 // the page that names the engine, and so left out of the preview build (tools/ui-preview.py,
@@ -1489,7 +1497,7 @@ import UniformTypeIdentifiers
 
     func backUpSaves() async throws -> BCDSavesBackup {
         let made = try await Task.detached(priority: .userInitiated) { try SaveBackup.backup() }.value
-        return BCDSavesBackup(file: made.url, files: made.files, bytes: Int64(clamping: made.bytes), leftOut: made.leftOut)
+        return BCDSavesBackup(made)
     }
 
     func restoreSaves(from file: URL) async throws -> Int {

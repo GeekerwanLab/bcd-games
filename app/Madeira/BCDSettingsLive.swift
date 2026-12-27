@@ -6,6 +6,7 @@
 
 // Modified by BCD on 2026-12-03 for the selected interface appearance.
 // Modified 2026-12-27 for GLaDiOS to keep storage measurements current.
+// Modified 2026-12-27 for GLaDiOS to report the same save backup limits as game details.
 
 import SwiftUI
 import UIKit
@@ -837,8 +838,7 @@ struct BCDTouchEditorHost: View {
                 savesBusy = false
                 switch result {
                 case .success(let backup):
-                    savesMessage = "\(backup.files) files backed up, \(BCDFormat.bytes(Int64(backup.bytes)))"
-                        + (backup.leftOut > 0 ? "; \(backup.leftOut) very large files left out." : ".")
+                    savesMessage = BCDSavesBackup(backup).summary
                     done(backup.url)
                 case .failure(let error):
                     savesMessage = error.localizedDescription

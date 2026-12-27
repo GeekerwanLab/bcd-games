@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 GeekerwanLab
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
+// Modified 2026-12-27 for GLaDiOS to check empty exports and the ZIP64 entry count marker.
 // Run with python3 tests/host/check-save-backup.py --require-swift
 
 import Foundation
@@ -17,6 +18,9 @@ enum BCDFormat {
     static func fileStamp(_ date: Date, seconds: Bool) -> String { "2026-12-27_12-34" }
 }
 enum LibraryError: Error { case message(String) }
+struct AutoTuneText {
+    func deckText(_ zh: String, _ en: String) -> String { en }
+}
 struct LogStore {
     static let shared = LogStore()
     func log(_ text: String) {}
@@ -63,6 +67,40 @@ let prior = try SaveBackup.backup()
 check(prior.url.lastPathComponent == "GLaDiOS-saves-2026-12-27_12-34.zip", "minute stamp")
 check(prior.files == 3 && prior.leftOut == 1, "only the oversized file counts as left out")
 let original = try Data(contentsOf: prior.url)
+
+// A zero-byte file is a save. An empty selection cannot be restored.
+try fm.moveItem(at: file("users"), to: file("prior-users"))
+let kept = try fm.contentsOfDirectory(atPath: output.path).sorted()
+try fm.createDirectory(at: file("users"), withIntermediateDirectories: true)
+for scenario in ["empty", "cache only", "all oversized"] {
+    if scenario == "cache only" {
+        try fm.createDirectory(at: file("users/Test/Documents/Cache"), withIntermediateDirectories: true)
+        try Data([1]).write(to: file("users/Test/Documents/Cache/ignored"))
+    } else if scenario == "all oversized" {
+        try Data().write(to: file(large))
+        let handle = try FileHandle(forWritingTo: file(large))
+        try handle.truncate(atOffset: UInt64(SaveBackup.maxFile + 1))
+        try handle.close()
+    }
+    do {
+        _ = try SaveBackup.backup()
+        check(false, "published an empty archive for " + scenario)
+    } catch LibraryError.message(let reason) {
+        check(!reason.isEmpty, "missing explanation for " + scenario)
+    }
+    check(try fm.contentsOfDirectory(atPath: output.path).sorted() == kept, "no partial or empty export")
+    check(try Data(contentsOf: prior.url) == original, "old backup unchanged")
+}
+try Data().write(to: file(first))
+let zero = try SaveBackup.backup()
+check(zero.files == 1 && zero.leftOut == 1, "one empty file and one oversized file")
+try fm.removeItem(at: file(first))
+check(try SaveBackup.restore(from: zero.url) == 1, "zero-byte save restored")
+check(try Data(contentsOf: file(first)).isEmpty, "zero-byte payload preserved")
+try fm.removeItem(at: zero.url)
+try fm.moveItem(at: file("users"), to: file("test-users"))
+try fm.moveItem(at: file("prior-users"), to: file("users"))
+print("PASS: no empty shares, cleanup, retry with a zero-byte save")
 
 // The second root is visited after Documents, so a partial zip has already been written.
 try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file(second).path)
@@ -169,3 +207,22 @@ try fm.createSymbolicLink(atPath: documents.path, withDestinationPath: "../../Pr
 let recovered = try SaveBackup.backup()
 check(try Data(contentsOf: recovered.url) == Data(contentsOf: linked.url), "redirected root retry")
 print("PASS: independent redirected roots, logical names, boundary and retry")
+
+// One small archive with real central-directory entries, no tree of 65,535 source files.
+let limitURL = LibraryModel.work.appendingPathComponent("limit.zip")
+let writer = try SaveZipWriter(url: limitURL)
+for i in 1...65_535 {
+    try writer.add(name: "users/Test/Documents/\(i)", data: Data())
+}
+let end = writer.offset
+do {
+    try writer.add(name: "users/Test/Documents/extra", data: Data())
+    check(false, "accepted more than 65,535 entries")
+} catch {
+    check(writer.count == 65_535 && writer.offset == end, "rejected entry changed the archive")
+}
+try writer.finish()
+let full = try SaveZipReader(url: limitURL)
+check(full.entries.count == 65_535, "ZIP64 count")
+check(full.entries.last?.name == "users/Test/Documents/65535", "last save retained")
+print("PASS: ZIP64 count marker, last save retained and extra entry rejected")
