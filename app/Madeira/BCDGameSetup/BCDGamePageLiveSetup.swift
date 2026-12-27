@@ -3,6 +3,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 
+// Modified 2026-12-27 for GLaDiOS. Discard a program icon when its target has changed.
 import Foundation
 
 // The game page's setup sections, engine side (BCDGameSetupPage.swift has the words and rows; BCDGameSetupLaunch.swift does the work
@@ -317,7 +318,9 @@ extension BCDGamePageLive {
 
     private func useProgramIcon(_ game: BCDGame, _ entry: LibraryEntry) {
         let id = BCDGameSetupPage.exeIcon
-        setupNote(game, id, "Reading the program's icon…")
+        let reading = "Reading the program's icon…"
+        setupNote(game, id, reading)
+        let originalID = entry.id
         let relative = entry.launchRelativePath
         Task { [weak self] in
             let made = await Task.detached(priority: .userInitiated) { () -> (png: Data, width: Int)? in
@@ -326,6 +329,14 @@ extension BCDGamePageLive {
                 return (png, found.width)
             }.value
             guard let self else { return }
+            guard let current = self.entry(for: game), current.id == originalID,
+                  current.launchRelativePath.utf8.elementsEqual(relative.utf8),
+                  !self.exeIconRows(current).isEmpty else {
+                if BCDGameSetupNotes.shared.notes[game.id]?[id] == reading {
+                    self.setupNote(game, id, nil)
+                }
+                return
+            }
             guard let made else {
                 self.setupNote(game, id, "This program has no icon GLaDiOS can read.")
                 return
