@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS: match the localized readiness instruction.
 """Round 625 (the owner's item 26): Microsoft's 32-bit MFC for 32-bit games, downloaded on the device.
 
 What Lies in the Multiverse's Razer Chroma plug-in (T3CXNQ) and Muv-Luv photonflowers' Ages3ResT.dll (4FD24J) stopped for want of the
@@ -307,7 +308,8 @@ check('VCRuntime.x86 is the 32-bit package\'s model, with no bundled copy',
 rl = (APP / 'BCDReadinessLive.swift').read_text()
 rc = (APP / 'BCDReadinessCore.swift').read_text()
 check('readiness: a 32-bit game is told to download the 32-bit MFC until it is there',
-      'p.vcRuntimeX86 = VCRuntime.x86.isAvailable' in rl and 'Download the 32-bit MFC in Settings › Visual C++ runtime first.' in rc
+      'p.vcRuntimeX86 = VCRuntime.x86.isAvailable' in rl and 'if !provided.vcRuntimeX86 || !carried {' in rc
+      and '请前往「设置 › Visual C++」下载 32 位 MFC。' in rc
       and 'static let mfc32Names: Set<String> = ["mfc140.dll", "mfc140u.dll", "mfcm140.dll", "mfcm140u.dll"]' in rc
       and 'BCD does not carry the 32-bit one yet' not in rc)
 st = (APP / 'BCDSettings.swift').read_text()

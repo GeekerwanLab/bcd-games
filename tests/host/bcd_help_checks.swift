@@ -4,6 +4,7 @@
 // Round 604, "Help with this game": the debug run's rules, the game feedback message, the section's rows and the launch check, compiled on the
 // host by tests/host/check-bcd-help.py with BCDHelpCore.swift, BCDGameHelp.swift, BCDReadinessCore.swift, BCDGraphicsScan.swift, BCDStore.swift
 // and the game page's rules. `scan <folder> [vc] [mono] [openal] [physx] [xna] [dx]` prints the finding ids for a folder.
+// Modified 2026-12-27 for GLaDiOS: verify current debug, feedback and launch check messages.
 
 import Foundation
 
@@ -26,17 +27,17 @@ func debugRuns() {
           && BCDDebugRules.maxSteps == 600)
     var run = BCDDebugRun(entryID: "e1", title: "Hollow Knight", program: "hollow_knight.exe", problem: "crashes", steps: "open the map", armedAt: 1000)
     check("the comment names the problem and the steps, on one line",
-          BCDDebugRules.comment(for: run) == "Guided debug run: It crashes or closes. What I did: open the map")
+          BCDDebugRules.comment(for: run) == "引导式调试: It crashes or closes. What I did: open the map")
     run.steps = ""
-    check("... and has no steps part without steps", BCDDebugRules.comment(for: run) == "Guided debug run: It crashes or closes.")
+    check("... and has no steps part without steps", BCDDebugRules.comment(for: run) == "引导式调试: It crashes or closes.")
     run.problem = "nonsense"
     check("an unknown problem reads as Something else", BCDDebugRules.problem(run) == .other)
     run.problem = ""
     check("a run whose problem was not said has none, and its words leave it out",
-          BCDDebugRules.problem(run) == nil && BCDDebugRules.comment(for: run) == "Guided debug run." && BCDDebugRules.problemWords(run) == "not said"
+          BCDDebugRules.problem(run) == nil && BCDDebugRules.comment(for: run) == "引导式调试." && BCDDebugRules.problemWords(run) == "not said"
           && !BCDDebugRules.offerMessage(run, closed: false).contains("(") )
     run.steps = "open the map"
-    check("... with steps: just the steps", BCDDebugRules.comment(for: run) == "Guided debug run. What I did: open the map")
+    check("... with steps: just the steps", BCDDebugRules.comment(for: run) == "引导式调试. What I did: open the map")
     run.steps = ""
     run.problem = "slow"
     check("a run is its entry's session; a Steam game's run is also recognised by its App ID (its entry may not be saved yet)",
@@ -55,9 +56,12 @@ func debugRuns() {
           BCDDebugRules.offerable(run, appJustStarted: true, now: 2000) && !BCDDebugRules.offerable(run, appJustStarted: false, now: 2000))
     run.phase = .ended; run.endedAt = 1500
     check("a finished run is offered", BCDDebugRules.offerable(run, appJustStarted: false, now: 2000))
+    let disclosure = "日志包含所选的调试信息和性能跟踪数据。\n\n要向上游项目发送日志和补充说明吗？"
+        + "设备会先移除文件路径、名称和地址。只有选择「发送」才会提交。"
     check("the question says what is sent and that nothing is sent without Send",
-          BCDDebugRules.offerMessage(run, closed: false).contains("Nothing is sent unless you choose Send")
-          && BCDDebugRules.offerMessage(run, closed: true).contains("closed during the debug run") && BCDDebugRules.offerTitle(run, closed: true) == "The debug run closed BCD")
+          BCDDebugRules.offerMessage(run, closed: false) == "Hollow Knight (slow or stutters) 的调试已结束。" + disclosure
+          && BCDDebugRules.offerMessage(run, closed: true) == "调试 Hollow Knight (slow or stutters) 时，GLaDiOS 已退出。" + disclosure
+          && BCDDebugRules.offerTitle(run, closed: true) == "调试时 GLaDiOS 已退出")
 
     let suite = UserDefaults(suiteName: "bcd-help-check-\(UUID().uuidString)")!
     BCDDebugRules.save(run, suite)
@@ -65,6 +69,8 @@ func debugRuns() {
     BCDDebugRules.save(nil, suite)
     check("... and removed", BCDDebugRules.load(suite) == nil)
 }
+
+private let attachedLogNotice = "将先在本机清理游戏的上次日志，再发送日志和已有的性能记录，并在留言中附上日志编号。"
 
 func feedback() {
     var draft = BCDGameFeedbackDraft()
@@ -95,9 +101,10 @@ func feedback() {
     check("the message stays inside the intake's 4000 characters (3000 of words, 80 of the game's name)",
           long.unicodeScalars.count <= 4000 && BCDDebugRules.maxSteps == 600 && BCDGameFeedbackCore.maxWords == 3000, "\(long.unicodeScalars.count)")
     check("a value with spaces or an equals sign cannot split a field", BCDGameFeedbackCore.token("a b=c\n") == "abc")
+    let summary = "以下是完整消息。\n\n\(text)\n\n还会附上 GLaDiOS 构建版本、iOS 版本和设备型号。"
     check("the question shows the whole message and what goes with it",
-          BCDGameFeedbackCore.confirmation(message: text, attachLog: false).contains(text) && BCDGameFeedbackCore.confirmation(message: text, attachLog: false).contains("No name or account")
-          && BCDGameFeedbackCore.confirmation(message: text, attachLog: true).contains("last log goes first") && BCDGameFeedbackCore.confirmation(message: text, attachLog: true).contains("performance trace"))
+          BCDGameFeedbackCore.confirmation(message: text, attachLog: false) == summary + " No name or account."
+          && BCDGameFeedbackCore.confirmation(message: text, attachLog: true) == summary + " " + attachedLogNotice + " No name or account.")
 }
 
 func section() {
@@ -113,7 +120,7 @@ func section() {
     check("Start a debug run asks first and says nothing is sent unless the player chooses Send",
           g0.settings.first { $0.id == "help.start" }!.question?.message.contains("nothing is sent unless you choose Send") == true)
     check("the log toggle is locked without a log", g0.settings.first { $0.id == "help.fb.log" }!.locked != nil)
-    check("the first row of each block starts a heading", g0.settings[0].heading == "Before you play" && g0.settings[1].heading == "Debug run" && g0.settings[4].heading == "Tell BCD how it ran")
+    check("the first row of each block starts a heading", g0.settings[0].heading == "Before you play" && g0.settings[1].heading == "Debug run" && g0.settings[4].heading == "Tell GLaDiOS how it ran")
     check("the problem choice starts at 'Not said' and lists the seven problems after it",
           g0.settings[1].choices.count == 8 && g0.settings[1].choices.first?.label == "Not said" && g0.settings[1].value == "" && g0.settings[1].isDefault)
     check("the section has no warning-coloured note of its own (the rows say it)", g0.note == nil)
@@ -131,7 +138,7 @@ func section() {
     let send1 = g1.settings.first { $0.id == "help.fb.send" }!
     check("with a result, Send feedback is open and its question holds the whole message",
           send1.locked == nil && send1.question?.message.contains("[game-feedback] result=hard issues=slow game=Hollow Knight") == true
-          && send1.question?.message.contains("last log goes first") == true && send1.question?.confirm == "Send")
+          && send1.question?.message.contains(attachedLogNotice) == true && send1.question?.confirm == "Send")
     check("the log toggle is open with a log", g1.settings.first { $0.id == "help.fb.log" }!.locked == nil)
     check("a ticked problem shows as on", g1.settings.first { $0.id == "help.fb.issue.slow" }!.isOn)
     check("a clean launch check says nothing is missing", g1.settings[0].value == "Nothing missing")
@@ -171,9 +178,10 @@ func readiness() {
           ids(glide, files: ["glide2x.dll"]).isEmpty && BCDReadiness.evaluate(modules: glide, files: [], provided: none, complete: false).isEmpty)
     check("a game that imports only what Windows and BCD have has nothing missing",
           ids([module("g.exe", true, ["kernel32.dll", "d3d11.dll", "vcruntime140.dll", "msvcp140.dll", "xinput1_3.dll"])]).isEmpty)
+    let mfc64 = BCDReadiness.evaluate(modules: [module("a.dll", true, ["mfc140u.dll"])], files: [], provided: none)
     check("a 64-bit MFC game without Microsoft's Visual C++ runtime is told to download it",
-          ids([module("a.dll", true, ["mfc140u.dll"])]) == ["mfc64"]
-          && BCDReadiness.evaluate(modules: [module("a.dll", true, ["mfc140u.dll"])], files: [], provided: none)[0].text.contains("Settings"))
+          mfc64.map(\.id) == ["mfc64"] && mfc64[0].fixable
+          && mfc64[0].text == "a.dll 需要 mfc140u.dll（微软 MFC）。请先在设置中下载 Visual C++ 运行库。")
     var vc = none; vc.vcRuntimeX64 = true
     check("... and with it, nothing is missing", ids([module("a.dll", true, ["mfc140u.dll", "mfc140.dll"])], vc).isEmpty)
     check("... except an MFC file Microsoft's x64 copy does not hold (the debug one), which BCD cannot supply",
@@ -181,7 +189,8 @@ func readiness() {
     // Round 625 (the owner's item 26): the 32-bit MFC is downloadable (Settings › Visual C++ runtime › 32-bit MFC); a game takes it with env.MADEIRA_MFC32 = 1.
     let mfc32 = BCDReadiness.evaluate(modules: [module("muv-luv_pf.exe", false, ["mfc140u.dll"])], files: [], provided: vc)
     check("a 32-bit MFC game without the 32-bit MFC is told to download it (the 64-bit runtime does not count)",
-          mfc32.map { ($0.id, $0.fixable) }.first! == ("mfc32", true) && mfc32[0].text.contains("Download the 32-bit MFC in Settings › Visual C++ runtime first"))
+          mfc32.map(\.id) == ["mfc32"] && mfc32[0].fixable
+          && mfc32[0].text == "muv-luv_pf.exe 是 32 位程序，需要 mfc140u.dll（微软 MFC）。请前往「设置 › Visual C++」下载 32 位 MFC。")
     var vc32 = vc; vc32.vcRuntimeX86 = true
     check("... and with it, nothing is missing (the four DLLs of Microsoft's 32-bit package)",
           ids([module("muv-luv_pf.exe", false, ["mfc140u.dll", "mfc140.dll", "mfcm140.dll", "mfcm140u.dll"])], vc32).isEmpty)
@@ -222,8 +231,8 @@ func readiness() {
     // Round 624 (agent E1 S1, Aliens: Colonial Marines VMJ4WV): Valve's steam_api missing from the game's own copy (c0000135 before any window).
     let noSteamAPI = BCDReadiness.evaluate(modules: [module("ACM.exe", false, ["kernel32.dll", "steam_api.dll"])], files: [], provided: none)
     check("a program that imports steam_api.dll from a folder without it: the copy is incomplete, no fix BCD offers",
-          noSteamAPI.map { ($0.id, $0.fixable) }.first! == ("steamapi", false) && noSteamAPI[0].text.contains("ACM.exe needs steam_api.dll")
-          && noSteamAPI[0].text.contains("install the game again"))
+          noSteamAPI.map(\.id) == ["steamapi"] && !noSteamAPI[0].fixable
+          && noSteamAPI[0].text == "ACM.exe 需要的 steam_api.dll 不在游戏文件夹中。请补齐缺失文件或重新安装游戏后再试。")
     check("... steam_api64.dll the same; the file anywhere in the folder tree: nothing",
           ids([module("g.exe", true, ["steam_api64.dll"])]) == ["steamapi"]
           && ids([module("g.exe", true, ["steam_api64.dll"])], files: ["steam_api64.dll"]).isEmpty
@@ -234,7 +243,9 @@ func readiness() {
     let noLowLat = BCDReadiness.evaluate(modules: [module("RDR2.exe", true, ["kernel32.dll", "nvlowlatencyvk.dll"])], files: [], provided: none)
     check("a program that imports NvLowLatencyVk.dll from a folder without it: the copy is incomplete, no fix BCD offers; with the file, or a scan "
           + "that stopped at its limit, nothing",
-          noLowLat.map { ($0.id, $0.fixable) }.first! == ("nvlowlatency", false) && noLowLat[0].text.contains("RDR2.exe needs nvlowlatencyvk.dll")
+          noLowLat.map(\.id) == ["nvlowlatency"] && !noLowLat[0].fixable
+          && noLowLat[0].text == "RDR2.exe 需要 nvlowlatencyvk.dll，它是游戏自带的 NVIDIA 低延迟库。"
+              + "当前游戏文件夹中缺少此文件，请补齐或重新安装游戏后再试。"
           && ids([module("RDR2.exe", true, ["nvlowlatencyvk.dll"])], files: ["nvlowlatencyvk.dll"]).isEmpty
           && BCDReadiness.evaluate(modules: [module("RDR2.exe", true, ["nvlowlatencyvk.dll"])], files: [], provided: none, complete: false).isEmpty)
     check(".NET without Wine Mono says to download it; with it, nothing", ids([module("g.exe", false, ["mscoree.dll"])]) == ["mono"]
@@ -261,8 +272,10 @@ func readiness() {
     check("XNA: the game's folder names the framework and the runtime is missing", ids([], files: ["microsoft.xna.framework.dll"]) == ["xna"]
           && ids([], files: ["microsoft.xna.framework.dll"], { var p = none; p.xna = true; return p }()).isEmpty)
     let findings = BCDReadiness.evaluate(modules: [module("a.exe", false, ["mfc140ud.dll", "openal32.dll", "physxloader.dll"])], files: [], provided: none)
-    check("what can be fixed comes first; the note shows two and counts the rest", findings.first?.fixable == true && findings.last?.fixable == false
-          && BCDReadiness.note(findings)!.hasSuffix("(1 more in the log.)") && BCDReadiness.note([]) == nil, BCDReadiness.note(findings) ?? "nil")
+    check("what can be fixed comes first; the note shows two and counts the rest",
+          findings.map(\.fixable) == [true, true, false]
+          && BCDReadiness.note(findings) == findings[0].text + " " + findings[1].text + "（另有 1 项，详见日志。）"
+          && BCDReadiness.note([]) == nil, BCDReadiness.note(findings) ?? "nil")
     check("a finding is reported once even when ten programs import the same file",
           ids((0..<10).map { module("m\($0).dll", true, ["mfc140u.dll"]) }) == ["mfc64"])
     check("the log line names the findings, and 'no fix' where there is none",

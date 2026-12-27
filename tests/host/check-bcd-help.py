@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS: check the shared launch status and waiting pages.
 """Help with a game (round 604): the guided debug run (D5), game feedback through the Feedback intake (D7) and the launch check (D6).
 
 Behaviour (swiftc; --require-swift makes its absence a failure):
@@ -80,7 +81,9 @@ recorder_text = (APP / "BCDSessionRecorderLive.swift").read_text()
 
 # ---- 1. licence, layering, project -------------------------------------------------------------------------------
 for f in FILES:
-    check(texts[f].startswith(HEADER), f"{f}: BCD's licence header")
+    stamp = ("// Modified for GLaDiOS: application display text only.\n" if f == "BCDGameHelp.swift" else
+             "// Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.\n")
+    check(texts[f].startswith(stamp + HEADER), f"{f}: BCD's licence header")
     check(pbx.count(f"/* {f} in Sources */") == 2 and pbx.count(f"path = {f};") == 1, f"the Xcode project builds {f}")
 for f in ("BCDHelpCore.swift", "BCDGameHelp.swift", "BCDReadinessCore.swift"):
     c = code(texts[f])
@@ -112,7 +115,8 @@ check("if tries > 100 || library.current != nil { drop(); return }" in look and 
       and "UIApplication.shared.applicationState == .active" in look and "BCDCrashPrompt.presenter()" in look,
       "the question waits for a free screen, is dropped when a game starts or after five minutes, and never takes a screen away")
 present = block(prompt, "private func present(on top: UIViewController) {")
-check(present.count("LogUpload.send(") == 1 and 'title: "Send log"' in present and "BCDLogComment.prefill = BCDDebugRules.comment(for: run)" in present and "BCDLogComment.ask(for: log, {" in present,
+check(present.count("LogUpload.send(") == 1 and 'let send = UIAlertAction(title: "发送日志", style: .default)' in present
+      and "BCDLogComment.prefill = BCDDebugRules.comment(for: run)" in present and "BCDLogComment.ask(for: log, {" in present,
       "the log goes only from 'Send log', through the comment box that starts with the player's notes")
 check("BCDDebugRunLive.shared.finish()" in present and "self.run = nil" in present, "one question per run: it is spent when shown")
 app_started = block(run_cls, "func appStarted() {")
