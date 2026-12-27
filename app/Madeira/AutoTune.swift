@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Keep cached Auto-tune state tied to the file read.
 //
 //  AutoTune.swift
 //  Madeira
@@ -85,65 +86,65 @@ enum AutoTune {
     static var markerURL: URL? { GameProfile.directory?.appendingPathComponent("autotune-session.json") }
     static var overrideURL: URL? { MadeiraConfig.documents?.appendingPathComponent("autotune-rules.json") }
 
-    private struct CachedState {
-        var exists: Bool
-        var sec: Int
-        var nsec: Int
-        var size: off_t
-        var state: AutoTuneState
+    // An atomic replacement can preserve both size and modification time.
+    private struct StateStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mtime, mtimeNsec: Int
+        let ctime, ctimeNsec: Int
+
+        init?(_ path: String) {
+            var st = stat()
+            guard stat(path, &st) == 0 else { return nil }
+            device = st.st_dev
+            inode = st.st_ino
+            size = st.st_size
+            mtime = st.st_mtimespec.tv_sec
+            mtimeNsec = st.st_mtimespec.tv_nsec
+            ctime = st.st_ctimespec.tv_sec
+            ctimeNsec = st.st_ctimespec.tv_nsec
+        }
     }
     private static let stateLock = NSLock()
-    private static var stateCache: [String: CachedState] = [:]
-
-    private static func fileStamp(_ path: String) -> (exists: Bool, sec: Int, nsec: Int, size: off_t) {
-        var st = stat()
-        guard stat(path, &st) == 0 else { return (false, 0, 0, 0) }
-        return (true, Int(st.st_mtimespec.tv_sec), Int(st.st_mtimespec.tv_nsec), st.st_size)
-    }
+    private static var stateCache: [String: (stamp: StateStamp, state: AutoTuneState)] = [:]
 
     static func state(_ windowsPath: String) -> AutoTuneState {
         guard let u = stateURL(windowsPath) else { return AutoTuneState() }
         let path = u.path
-        let stamp = fileStamp(path)
-        stateLock.lock()
-        if let cached = stateCache[path],
-           cached.exists == stamp.exists, cached.sec == stamp.sec, cached.nsec == stamp.nsec, cached.size == stamp.size {
-            stateLock.unlock()
-            return cached.state
+        // Retry one replacement. If the file keeps changing, leave the last read uncached.
+        var loaded = AutoTuneState()
+        for _ in 0..<2 {
+            guard let stamp = StateStamp(path) else { return AutoTuneState() }
+            if let cached = stateLock.withLock({ stateCache[path] }), cached.stamp == stamp {
+                return cached.state
+            }
+            guard let d = try? Data(contentsOf: u) else { return AutoTuneState() }
+            loaded = (try? JSONDecoder().decode(AutoTuneState.self, from: d)) ?? AutoTuneState()
+            guard StateStamp(path) == stamp else { continue }
+            stateLock.withLock { stateCache[path] = (stamp, loaded) }
+            break
         }
-        stateLock.unlock()
-        let loaded: AutoTuneState
-        if stamp.exists, let d = try? Data(contentsOf: u),
-           let s = try? JSONDecoder().decode(AutoTuneState.self, from: d) {
-            loaded = s
-        } else {
-            loaded = AutoTuneState()
-        }
-        let after = fileStamp(path)
-        stateLock.lock()
-        stateCache[path] = CachedState(exists: after.exists, sec: after.sec, nsec: after.nsec, size: after.size, state: loaded)
-        stateLock.unlock()
         return loaded
     }
     static func save(_ state: AutoTuneState, _ windowsPath: String) {
         guard let u = stateURL(windowsPath) else { return }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let d = try? enc.encode(state) {
-            try? d.write(to: u, options: .atomic)
-            let stamp = fileStamp(u.path)
-            stateLock.lock()
-            stateCache[u.path] = CachedState(exists: stamp.exists, sec: stamp.sec, nsec: stamp.nsec, size: stamp.size, state: state)
-            stateLock.unlock()
-        }
+        do {
+            let d = try enc.encode(state)
+            try d.write(to: u, options: .atomic)
+        } catch { return }
+        // Another save may already have replaced our file. Only readers populate the cache.
+        let path = u.path
+        stateLock.withLock { stateCache[path] = nil }
     }
     /// "Undo all": the lines and the history go.
     static func reset(_ windowsPath: String) {
         if let u = stateURL(windowsPath) {
             try? FileManager.default.removeItem(at: u)
-            stateLock.lock()
-            stateCache[u.path] = CachedState(exists: false, sec: 0, nsec: 0, size: 0, state: AutoTuneState())
-            stateLock.unlock()
+            let path = u.path
+            stateLock.withLock { stateCache[path] = nil }
         }
     }
 
