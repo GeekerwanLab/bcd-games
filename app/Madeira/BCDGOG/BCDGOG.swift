@@ -1,4 +1,5 @@
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
+// Modified 2026-12-27 for GLaDiOS: hold existing GOG jobs without starting an update or repair during Windows.
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
@@ -264,6 +265,15 @@ import Foundation
     /// Resume of a paused job: an installed game's update or repair goes on, an install is installed again.
     func resume(_ id: String) {
         if installs[id] != nil { enqueueInstalled(id, kind(id)) } else { install(id) }
+    }
+
+    /// Only the confirmed Windows action may defer an existing job. Keep the
+    /// requested or persisted update/repair kind, including an automatic hold.
+    func resumeAfterWindows(_ id: String) -> Bool {
+        let key = key(id)
+        guard Self.enabled, BCDGOGCatalog.validID(id), queue.canHold(key), let job = queue.job(key) else { return false }
+        if let reason = blocker(key) { tell(reason); return false }
+        return queue.enqueue(key, title: job.title)
     }
 
     private func enqueueInstalled(_ id: String, _ kind: BCDGOGJobKind) {

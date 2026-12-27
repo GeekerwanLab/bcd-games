@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: simulate accepted Windows resumes in the sample store.
 
 import Foundation
 import SwiftUI
@@ -33,6 +34,10 @@ import SwiftUI
     func verify(_ game: BCDGame) {}
     func pauseDownload(_ id: String) {}
     func resumeDownload(_ id: String) {}
+    func resumeRequest(for download: BCDDownload) -> BCDDownloadResume? {
+        guard desktopSample?.windowsRunning == true else { return .now }
+        return .afterWindows(session: 0, enqueue: { true })
+    }
     func cancelDownload(_ id: String) {}
     func enableJIT() {}
     func signIn(_ store: BCDStoreFront) {}

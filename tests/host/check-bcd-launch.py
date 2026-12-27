@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS: follow the shared Steam enqueue path for Windows resumes.
 """Every way BCD's interface starts or downloads a game goes the classic library's way
 (app/Madeira/BCDLiveStore.swift; docs/BCD-UI-ARCHITECTURE.md). The owner, 2026-10-18: a game
 chosen on the home screen or in the library must start as before, whatever it is: a Steam game
@@ -302,9 +303,12 @@ check("SteamOwnedLibrary.shared.pause(appID)" in block(store, "func pauseDownloa
 # Wave 3: the classic download sheet's buttons (Install, Resume, Try again, Download the update, Check files) are
 # deleted; BCDLiveStore's install, update, resume and verify (checked below) call the same SteamOwnedLibrary functions.
 install = code(block(owned, "func install(_ appID: Int, library: String? = nil)"))
+enqueue = code(block(owned, "private func enqueueInstall("))
+held = code(block(owned, "func resumeAfterWindows("))
 pump = code(block(owned, "private func pump()"))
 run = code(block(owned, "private func run(_ appID: Int) async"))
-check(ordered(install, "guard Self.enabled else { return }", "guard signedIn else {", "queue.append(appID)", "pump()")
+check("enqueueInstall(appID, library: library)" in install and "return enqueueInstall(appID, library: nil)" in held
+      and ordered(enqueue, "guard Self.enabled else { return false }", "guard signedIn else {", "queue.append(appID)", "pump()")
       and "SteamDownloadBackground.shared.downloadStarted(appID: appID," in pump
       and "SteamDownloadBackground.shared.progress(progress)" in run and "SteamDownloadBackground.shared.downloadEnded(" in run,
       "SteamOwnedLibrary.install queues the game and its pump starts iOS 26's continued-processing task (SteamDownloadBackground)")

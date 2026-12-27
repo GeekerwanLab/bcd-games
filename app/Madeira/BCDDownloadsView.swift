@@ -1,4 +1,5 @@
 // Modified for GLaDiOS: application display text only.
+// Modified 2026-12-27 for GLaDiOS: check the live download and desktop again when a Duo prompt is answered.
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
@@ -196,15 +197,12 @@ struct BCDDownloadsView: View {
     /// downloaded is lost); a running or waiting one pauses.
     private func primary(_ download: BCDDownload) {
         if BCDDownloadButton(paused: download.paused, failed: download.failed != nil).resumes {
-            if waitingForWindows {
-                guard !store.windowsStarting, !store.windowsClosing else { return }
+            guard let request = store.resumeRequest(for: download) else { return }
+            if waitingForWindows, case .afterWindows(let session, _) = request {
                 menu?.confirm(BCDGameQuestion(title: "Stop Windows and resume?",
                     message: "Downloads are paused while Windows is running. All Windows programs will close and unsaved changes will be lost.",
                     confirm: "Stop Windows", destructive: true, defaultCancel: true)) {
-                    // Queue first: the session hold releases only after Windows
-                    // actually exits. A failed shutdown leaves the job waiting.
-                    store.actions?.resumeDownload(download.id)
-                    store.stopWindows?()
+                    store.confirmResume(download, session: session)
                 }
             } else {
                 store.actions?.resumeDownload(download.id)
