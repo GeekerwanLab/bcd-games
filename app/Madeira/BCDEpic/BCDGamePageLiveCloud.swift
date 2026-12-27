@@ -4,6 +4,8 @@
 // Modified 2026-12-27 for GLaDiOS. Keep an explicit per-game cloud override.
 
 // Modified 2026-12-27 for GLaDiOS. Invalidate pending sync results when the player turns saves off.
+// Modified 2026-12-27 for GLaDiOS. Check source file counts before offering a direction.
+// Modified 2026-12-27 for GLaDiOS. Capture the displayed conflict before scheduling the choice.
 import Combine
 import Foundation
 
@@ -37,7 +39,8 @@ extension BCDGamePageLive {
     /// The player's choice for saves that differ.
     func storeCloudKeep(_ game: BCDGame, fromCloud: Bool) -> Bool {
         guard let app = storeCloudApp(game) else { return false }
-        Task { await BCDEpicCloud.shared.resolve(app, useCloud: fromCloud) }
+        guard let comparison = BCDEpicCloud.shared.state(app).choice?.id else { return true }
+        Task { await BCDEpicCloud.shared.resolve(app, useCloud: fromCloud, comparison: comparison) }
         return true
     }
 
@@ -81,6 +84,9 @@ extension BCDGamePageLive {
         case .ready:
             switch state.verdict {
             case .conflict?:
+                d.cloudComparison = state.choice?.id
+                d.canKeepCloudSaves = state.choice != nil && state.cloudFiles > 0
+                d.canKeepDeviceSaves = state.choice != nil && state.deviceFiles > 0
                 d.cloudConflicts = state.differences.map { save in
                     BCDCloudConflict(name: save.name, cloudDate: save.cloudDate, cloudBytes: Int64(clamping: save.cloudBytes),
                                      deviceDate: save.deviceBytes == nil ? nil : (save.deviceDate ?? .distantPast), deviceBytes: Int64(clamping: save.deviceBytes ?? 0))

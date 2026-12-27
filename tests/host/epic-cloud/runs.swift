@@ -3,6 +3,7 @@
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
 // Host adapters for BCDEpicCloud. All files live under the test runner's temporary directory.
 // Requests go straight to a dictionary. The real manifest, download, scan and record store are used.
+// Modified 2026-12-27 for GLaDiOS. Match the encodable install record used by the controller.
 import Foundation
 
 func require(_ ok: Bool, _ context: String = #function, line: Int = #line) {
@@ -19,7 +20,7 @@ struct LibraryEntry { var id = UUID(); var enabled = true }
     var entries = [LibraryEntry()]
     var current: Int?
 }
-struct BCDEpicInstallRecord {
+struct BCDEpicInstallRecord: Encodable {
     var entryID: UUID?
     var title = "Fixture", namespace = "sample", catalogItemId = "item", root = "drive"
     var hostFolder: URL?
@@ -177,6 +178,36 @@ final class BCDEpicAPI {
         require(!FileManager.default.fileExists(atPath: slot.path))
     }
 
+    // Nothing about the account or installation changes. The player saves during the request.
+    static func localEdits(_ cloudBytes: Data) async throws {
+        try reset()
+        let alternate = slot.deletingLastPathComponent().appendingPathComponent("SAVE.DAT")
+        let first = Data("first".utf8), newer = Data("later".utf8)
+        api.intercept = { if $0 == "list" { try first.write(to: alternate) } }
+        await cloud.check(app)
+        require((try? Data(contentsOf: alternate)) == first && record?.baseline == nil, "New save overwritten")
+        api.intercept = nil
+        await cloud.check(app, automatic: false)
+        require(cloud.state(app).verdict == .conflict)
+
+        api.intercept = { if $0 == "chunk" { try newer.write(to: alternate, options: .atomic) } }
+        await cloud.resolve(app, useCloud: true)
+        require((try? Data(contentsOf: alternate)) == newer && record?.baseline == nil, "Late edit overwritten")
+        api.intercept = nil
+        await cloud.check(app, automatic: false)
+        api.intercept = { if $0 == "list" { try FileManager.default.removeItem(at: alternate) } }
+        await cloud.resolve(app, useCloud: true)
+        require(!FileManager.default.fileExists(atPath: slot.path) && !FileManager.default.fileExists(atPath: alternate.path))
+        require(record?.baseline == nil && !cloud.isBusy && !FileManager.default.fileExists(atPath: BCDEpicCloud.backupsRoot.path))
+
+        try newer.write(to: slot)
+        api.intercept = nil
+        await cloud.check(app, automatic: false)
+        await cloud.resolve(app, useCloud: true)
+        require((try? Data(contentsOf: slot)) == cloudBytes && record?.baseline?.device["save.dat"] != nil)
+        require(cloud.state(app).backedUp == 1 && cloud.state(app).verdict == .inSync)
+    }
+
     static func main() async throws {
         let bytes = Data("cloud".utf8)
         let package = try EpicSaveWriter.package(files: [.init(path: "save.dat", data: bytes)], appName: app,
@@ -228,5 +259,7 @@ final class BCDEpicAPI {
         require(restored == bytes && cloud.state(app).verdict == .inSync && cloud.state(app).received == 1)
         require(record?.baseline?.device["save.dat"] != nil && record?.baseline?.device == record?.baseline?.cloud)
         print("PASS: retry saves the correct bytes and common record")
+        try await localEdits(bytes)
+        print("PASS: local creates, edits and deletions interrupt stale downloads; a fresh choice still restores")
     }
 }

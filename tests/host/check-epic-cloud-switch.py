@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 GeekerwanLab
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
+# Modified 2026-12-27 for GLaDiOS. Exercise the live conflict confirmation hook.
 """Run the game page's cloud buttons against the offline sync fixture."""
 import argparse
 from contextlib import nullcontext
@@ -48,6 +49,9 @@ def prepare(work):
                       "func set(_ setting:")
     log = part(backend, 'calls.append("set ', " }")
     backend = replace(backend, log, log + "\n        " + hook)
+    keep = part(live, "if storeCloudKeep(", "\n").rstrip()
+    log = part(backend, 'calls.append("keep ', " }")
+    backend = replace(backend, log, log + "\n        " + keep)
     (work / "Backend.swift").write_text(backend)
 
     # Reuse the sync tests' in-memory service and installation with actual setting precedence.
