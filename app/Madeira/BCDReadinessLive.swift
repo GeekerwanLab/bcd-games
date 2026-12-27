@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
-// Modified 2026-12-27 for GLaDiOS: refresh waiting pages when a launch check finishes.
+// Modified 2026-12-27 for GLaDiOS: refresh waiting pages and report the launch check's limitations.
 
 import Foundation
 
@@ -37,16 +37,18 @@ import Foundation
     struct Status {
         var note: String?
         var checked = true
+        var limitation: BCDReadiness.Limitation?
     }
 
     func status(for entry: LibraryEntry, page: BCDGameDetailBackend) -> Status {
-        guard Self.enabled, let root = BCDGraphicsDefaults.folder(of: entry) else { return Status() }
+        guard Self.enabled else { return Status(limitation: .disabled) }
+        guard let root = BCDGraphicsDefaults.folder(of: entry) else { return Status(limitation: .unavailable) }
         let target = LibraryModel.drive.appendingPathComponent(entry.launchRelativePath)
         let signature = BCDGraphicsDefaults.folderSignature(root, target: target)
         if let scan = scans[root.path], scan.signature == signature {
             let note = BCDReadiness.note(BCDReadiness.evaluate(modules: scan.modules, files: scan.files, provided: Self.provided(), complete: scan.complete,
                                                               mainFile: Self.mainFile(entry), mainPath: entry.launchRelativePath, steamAppID: entry.steamAppID))
-            return Status(note: note)
+            return Status(note: note, limitation: scan.complete ? nil : .partial)
         }
         // A menu can start a scan without a page. Later reads join it once per open page.
         let inFlight = running[root.path] != nil

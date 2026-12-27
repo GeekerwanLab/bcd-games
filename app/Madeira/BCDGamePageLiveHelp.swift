@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
-// Modified 2026-12-27 for GLaDiOS: use the page's launch check in Help.
+// Modified 2026-12-27 for GLaDiOS: use the page's launch check and its limitations in Help.
 
 import Foundation
 
@@ -41,6 +41,7 @@ extension BCDGamePageLive {
         state.hasLog = drafts.hasLog[game.id] ?? false
         state.readiness = readiness.note
         state.readinessChecked = readiness.checked
+        state.readinessLimitation = readiness.limitation
         if state.feedback.attachLog && !state.hasLog { state.feedback.attachLog = false }
         let numbers = drafts.numbers[game.id] ?? nil
         state.message = BCDGameFeedbackCore.text(game: game.title, draft: state.feedback, numbers: numbers)

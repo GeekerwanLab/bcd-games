@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS: verify launch check labels and finding priority.
 // Round 604, "Help with this game": the debug run's rules, the game feedback message, the section's rows and the launch check, compiled on the
 // host by tests/host/check-bcd-help.py with BCDHelpCore.swift, BCDGameHelp.swift, BCDReadinessCore.swift, BCDGraphicsScan.swift, BCDStore.swift
 // and the game page's rules. `scan <folder> [vc] [mono] [openal] [physx] [xna] [dx]` prints the finding ids for a folder.
@@ -145,6 +146,16 @@ func section() {
     s.readiness = "x.exe wants mfc140u.dll."
     check("a launch check with a finding says see below, and the headline warns", BCDGameHelp.group(s).settings[0].value == "See below" && BCDGameHelp.group(s).headline == "Something is missing"
           && BCDGameHelp.group(s).settings[0].note == "x.exe wants mfc140u.dll.")
+    var limited = s
+    limited.readinessLimitation = .partial
+    check("a partial scan still reports a known finding", BCDGameHelp.group(limited).settings[0].value == "See below"
+          && BCDGameHelp.group(limited).settings[0].note == s.readiness)
+    limited.readiness = nil
+    check("an incomplete scan makes no clean claim", BCDGameHelp.group(limited).settings[0].value == "Partial")
+    limited.readinessLimitation = .disabled
+    check("the check is off", BCDGameHelp.group(limited).settings[0].value == "Disabled")
+    limited.readinessLimitation = .unavailable
+    check("no folder to scan", BCDGameHelp.group(limited).settings[0].value == "Not available")
     s.sending = true
     check("while sending, the button is locked", BCDGameHelp.group(s).settings.first { $0.id == "help.fb.send" }!.locked == "Sending…")
     s.sending = false

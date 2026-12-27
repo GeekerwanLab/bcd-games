@@ -12,13 +12,13 @@ page = (app / "BCDGamePageLive.swift").read_text()
 core = (app / "BCDReadinessCore.swift").read_text()
 
 # Replace only device and file inputs. Keep the live cache, scheduling and evaluation.
-live = (live[:live.index("    static var enabled:")] + "    static let enabled = true\n"
+live = (live[:live.index("    static var enabled:")] + "    static var enabled: Bool { BCDGraphicsDefaults.enabled }\n"
         + live[live.index("    private struct Scan"):live.index("    static func provided()")]
         + "    static func provided() -> BCDReadinessProvided { .init() }\n"
         + live[live.index("    static func mainFile("):])
 core = core[:core.index("    static func scan(")] + """
     static func scan(_ root: URL) -> (modules: [BCDReadinessModule], files: Set<String>, complete: Bool) {
-        ([], [], true)
+        ([], [], BCDGraphicsDefaults.complete)
     }
 }
 """
@@ -29,7 +29,8 @@ struct LibraryEntry { let title = "Test", launchRelativePath = "Test/a.exe", ste
 enum LibraryModel { static let drive = URL(fileURLWithPath: "/test", isDirectory: true) }
 enum BCDGraphicsDefaults {
     static var stamp = "a"
-    static func folder(of entry: LibraryEntry) -> URL? { LibraryModel.drive }
+    static var enabled = true, available = true, complete = true
+    static func folder(of entry: LibraryEntry) -> URL? { available ? LibraryModel.drive : nil }
     static func folderSignature(_ root: URL, target: URL) -> String { stamp }
 }
 class LogStore { static let shared = LogStore(); func log(_ text: String) {} }
@@ -80,6 +81,20 @@ class DispatchQueue {
         worker.step()
         ui.step()
         check(second == [true, false, true] && worker.jobs.isEmpty && ui.jobs.isEmpty, "retry completes")
+        a.onChange = nil
+        BCDGraphicsDefaults.enabled = false
+        check(a.read().limitation == .disabled, "disabled before cache lookup")
+        BCDGraphicsDefaults.enabled = true
+        BCDGraphicsDefaults.available = false
+        check(a.read().limitation == .unavailable && worker.jobs.isEmpty, "no folder")
+        BCDGraphicsDefaults.available = true
+        BCDGraphicsDefaults.complete = false
+        BCDGraphicsDefaults.stamp = "partial"
+        check(!a.read().checked, "not settled until the scan returns")
+        worker.step()
+        ui.step()
+        let limited = a.read()
+        check(limited.checked && limited.note == nil && limited.limitation == .partial, "partial answer")
         print("PASS launch check completion, coalescing, rebinding and changed signature")
     }
 }
