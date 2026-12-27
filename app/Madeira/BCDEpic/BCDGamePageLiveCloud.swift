@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Keep an explicit per-game cloud override.
 
 // Modified 2026-12-27 for GLaDiOS. Invalidate pending sync results when the player turns saves off.
 import Combine
@@ -43,7 +44,11 @@ extension BCDGamePageLive {
     /// The page's Turn on and Turn off: the game's own `env.BCD_EPIC_CLOUD` line (the page asked before Turn on). True for that setting.
     func storeCloudSet(_ setting: String, to value: String, for game: BCDGame) -> Bool {
         guard setting == BCDCloudSetting.enabled, let app = storeCloudApp(game) else { return false }
-        setLine(game, "env.BCD_EPIC_CLOUD", value == "1" ? "1" : "")
+        guard value == "0" || value == "1", let entry = entry(for: game) else { return true }
+        // Clearing the line would inherit an enabled entry or global default.
+        let key = "env.BCD_EPIC_CLOUD"
+        setLine(game, key, value)
+        guard GameProfile(windowsPath: entry.windowsPath).get(key) == value else { return true }
         if value != "1" { BCDEpicCloud.shared.stop(app) }
         onChange?()
         if value == "1" { Task { await BCDEpicCloud.shared.check(app) } }

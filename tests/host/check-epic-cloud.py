@@ -151,8 +151,11 @@ hooks = text["BCDGamePageLiveCloud.swift"]
 epic_fn = section(hooks, "    func storeCloudDetails(_ game: BCDGame, _ entry: LibraryEntry, into d: inout BCDGameDetails) {")
 check("guard BCDEpicCloud.isOn(entry) else { d.cloud = .off; return }" in epic_fn and epic_fn.index(".off") < epic_fn.index("BCDEpicCloud.shared.state(app)"),
       "the page: Epic's cloud row says Off, and reads no state, until the game's switch is on")
-check('guard setting == BCDCloudSetting.enabled, let app = storeCloudApp(game) else { return false }' in hooks and 'setLine(game, "env.BCD_EPIC_CLOUD", value == "1" ? "1" : "")' in hooks,
-      "turning on or off writes the game's own env.BCD_EPIC_CLOUD line")
+cloud_set = section(hooks, "    func storeCloudSet(")
+check("guard setting == BCDCloudSetting.enabled, let app = storeCloudApp(game) else { return false }" in cloud_set
+      and 'value == "0" || value == "1"' in cloud_set and 'let key = "env.BCD_EPIC_CLOUD"' in cloud_set
+      and 0 <= cloud_set.find("setLine(game, key, value)") < cloud_set.find("get(key) == value") < cloud_set.find("onChange?()"),
+      "a per-game cloud choice is saved explicitly and read back before publishing the change")
 check("game.store == .epic ? BCDEpicRules.claimedApp(game.id, enabled: BCDEpic.enabled) : nil" in hooks, "every hook does nothing for a game that is not an Epic game BCD installed")
 for hook in ("if storeCloudSync(game) { return }", "if storeCloudKeep(game, fromCloud: fromCloud) { return }", "if storeCloudSet(setting, to: value, for: game) { return }",
              "storeCloudDetails(game, entry, into: &d)", "storeCloudChanges,"):
