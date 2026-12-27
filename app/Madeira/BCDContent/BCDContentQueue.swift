@@ -7,6 +7,8 @@
 import Combine
 import Foundation
 
+// Modified 2026-12-27 for GLaDiOS. Scope progress to one run and protect finishing.
+
 /// The log of the content engine and the stores built on it. Lines carry store names, product
 /// IDs, counts, sizes and short reasons: never a token, a code, a secret, an account name, a URL
 /// or a path (`redact` cleans any text that came from a server before it could be logged).
@@ -92,7 +94,10 @@ enum BCDContentLog {
 
     @Published private(set) var jobs: [BCDContentKey: Job] = [:]
     private var order: [BCDContentKey] = []
-    private var active: (key: BCDContentKey, task: Task<Void, Never>)?
+    // Planning and download reports hop to the main actor in Tasks that inherit the run ID.
+    // A retry can already be active under the same key when an earlier Task arrives.
+    @TaskLocal private static var runID: UUID?
+    private var active: (key: BCDContentKey, id: UUID, task: Task<Void, Never>)?
     private var held: [BCDContentKey: Hold] = [:]
     private var stepBack = Set<BCDContentKey>()
     private var cancelling = Set<BCDContentKey>()
@@ -281,12 +286,17 @@ enum BCDContentLog {
             pump()
             return
         }
+        // A failed or interrupted finish keeps the byte counts, but a retry starts with planning.
+        if jobs[key]?.progress.phase == .finishing { jobs[key]?.progress.phase = .preparing }
         jobs[key]?.state = .active
         save()
         let title = jobs[key]?.title ?? key.description
         background?.jobStarted(title: title, store: driver.storeTitle)
         BCDContentLog.write("[content] started \(key)")
-        active = (key, Task { [weak self] in await self?.run(key, driver: driver) })
+        let id = UUID()
+        active = (key, id, Task { [weak self] in
+            await Self.$runID.withValue(id) { await self?.run(key, driver: driver) }
+        })
     }
 
     private func run(_ key: BCDContentKey, driver: BCDContentDriver) async {
@@ -349,7 +359,9 @@ enum BCDContentLog {
     }
 
     private func update(_ key: BCDContentKey, _ progress: BCDContentProgress) {
-        guard active?.key == key, jobs[key]?.state == .active, jobs[key]?.progress != progress else { return }
+        guard active?.key == key, active?.id == Self.runID,
+              let job = jobs[key], job.state == .active, job.progress.phase != .finishing,
+              job.progress != progress else { return }
         jobs[key]?.progress = progress
         background?.progress(progress)
     }
