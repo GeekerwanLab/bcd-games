@@ -11,6 +11,7 @@ import Foundation
 // session, what is remembered between runs, where a game says its saves are, and what a page shows of a sync. The formats and the sync
 // decision are upstream Madeira's EpicFormats.swift and EpicCloudSaves.swift (Legendary-derived); the app side is BCDEpicCloud.swift.
 // Foundation only: the host checks compile it.
+// Modified 2026-12-27 for GLaDiOS. Prepare one lowercase sort key per save name.
 //
 // A cloud save is a snapshot (a manifest and the 1 MiB chunks it names, under the account's savesync folder for the game). A newer upload
 // is a new snapshot and the older ones stay: nothing is ever overwritten or deleted in Epic's cloud.
@@ -240,7 +241,9 @@ struct BCDEpicCloudState: Equatable {
         var names = Set(cloudFiles.keys)
         for save in device { names.insert(save.path) }
         let byName = Dictionary(device.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-        for name in names.sorted(by: { $0.lowercased() < $1.lowercased() }) {
+        var ordered = names.map { (name: $0, key: $0.lowercased()) }
+        ordered.sort { $0.key < $1.key }
+        for (name, _) in ordered {
             let mine = byName[name], theirs = cloudFiles[name]
             if let mine, let theirs, mine.sha == theirs { continue }
             out.append(Difference(name: name, cloudBytes: cloud?.sizes[name] ?? 0, cloudDate: cloud?.date,

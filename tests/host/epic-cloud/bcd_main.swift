@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Cover conflict ordering with mixed case and Unicode names.
 // Host test for Epic's cloud saves in BCD (tests/host/check-epic-cloud.py): the save service over BCD's session, the save rule from the
 // catalog, what is remembered, what a page shows, and a whole sync against an in-memory service. Synthetic data only; Epic is never contacted.
 import CryptoKit
@@ -150,6 +151,12 @@ let http = BCDEpicCloudHTTP(api: api, accountID: account)
         check(differences.map(\.name) == ["changed.sav", "cloud-only.sav", "device-only.sav"], "the saves that differ: changed, only in the cloud, only here (the same one is not listed): \(differences.map(\.name))")
         check(differences[0].cloudBytes == 7 && differences[0].deviceBytes == 5 && differences[1].deviceBytes == nil && differences[2].cloudBytes == 0, "…each with what the two sides hold")
         check(BCDEpicCloudState.differences(device: [], cloud: nil).isEmpty, "nothing on either side: nothing differs")
+
+        let names = ["自动存档/Z.sav", "Z.sav", "Save.sav", "save.SAV", "a.SAV", "自动存档/a.SAV", "İ.sav"]
+        let mixed = names.map { EpicDeviceSave(path: $0, size: 1, sha: "11", modified: .distantPast, url: root) }
+        let ordered = BCDEpicCloudState.differences(device: mixed, cloud: nil).map(\.name)
+        check(ordered.map { $0.lowercased() } == names.map { $0.lowercased() }.sorted() && Set(ordered) == Set(names),
+              "a conflict keeps both case variants and orders the original paths by their lowercase spelling")
 
         // a whole sync against an in-memory service: upload, then download on another device
         final class Cloud: EpicCloudTransport, @unchecked Sendable {

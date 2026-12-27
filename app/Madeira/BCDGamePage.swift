@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Format each pair of cloud save descriptions once.
 // Modified 2026-12-27 for GLaDiOS. Handle the Turn off action on the cloud page.
 // Modified 2026-12-03: Edition presentation for game details and options.
 // Modified 2026-12-04: storefront install entry and compatibility reports.
@@ -2801,8 +2802,9 @@ private struct BCDGameOptionsList: View {
                                    detail: "Nothing more is read or sent. What is in the cloud stays.", run: { model.request(.set(BCDCloudSetting.enabled, "0")) }))
         }
         let files = d.cloudConflicts.map { conflict in
-            BCDGameRow(id: "save." + conflict.id, title: conflict.name,
-                       detail: conflict.lines(names.cloud).cloud + "\n" + conflict.lines(names.cloud).device, still: true)
+            let lines = conflict.lines(names.cloud)
+            return BCDGameRow(id: "save." + conflict.id, title: conflict.name,
+                              detail: lines.cloud + "\n" + lines.device, still: true)
         }
         let goingUp = BCDCloudPendingList.rows(d.cloudPending, up: true, size: BCDFormat.bytes)
         let comingDown = BCDCloudPendingList.rows(d.cloudPending, up: false, size: BCDFormat.bytes)
