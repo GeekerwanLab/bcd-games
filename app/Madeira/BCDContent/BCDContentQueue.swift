@@ -3,6 +3,7 @@
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Modified 2026-12-27 for GLaDiOS. Process queued plans off the main actor.
 
+// Modified 2026-12-27 for GLaDiOS: acknowledge accepted session holds for confirmed resumes.
 import Combine
 import Foundation
 
@@ -133,10 +134,20 @@ enum BCDContentLog {
 
     // MARK: Asked for by the interface
 
+    /// A confirmed resume can only register existing work for the current session.
+    func canHold(_ key: BCDContentKey) -> Bool {
+        guard inSession, sessionRunning(), let job = jobs[key] else { return false }
+        switch job.state {
+        case .paused, .failed: return true
+        case .active, .queued: return false
+        }
+    }
+
     /// Installs, or resumes: the job waits for its turn.
-    func enqueue(_ key: BCDContentKey, title: String) {
-        guard drivers[key.store] != nil, !cancelling.contains(key) else { return }
-        if active?.key == key || order.contains(key) { return }
+    @discardableResult
+    func enqueue(_ key: BCDContentKey, title: String) -> Bool {
+        guard drivers[key.store] != nil, !cancelling.contains(key) else { return false }
+        if active?.key == key || order.contains(key) { return false }
         var job = jobs[key] ?? Job(key: key, title: title, state: .queued)
         job.title = title
         if inSession {
@@ -144,7 +155,7 @@ enum BCDContentLog {
             job.state = .paused
             jobs[key] = job
             save()
-            return
+            return held[key] == .session
         }
         held[key] = nil
         job.state = .queued
@@ -153,6 +164,7 @@ enum BCDContentLog {
         save()
         startTimer()
         pump()
+        return true
     }
 
     func pause(_ key: BCDContentKey) {

@@ -1,4 +1,5 @@
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
+// Modified 2026-12-27 for GLaDiOS: revalidate download confirmations and require queue acceptance before shutdown.
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
@@ -148,6 +149,13 @@ struct BCDSystemStatus: Hashable {
 
 // MARK: - What the interface asks for
 
+/// Created afresh on each tap and confirmation. Only retain the session number
+/// across the prompt. The queue and desktop may both change before the answer.
+enum BCDDownloadResume {
+    case now
+    case afterWindows(session: Int, enqueue: @MainActor () -> Bool)
+}
+
 @MainActor protocol BCDActions: AnyObject {
     func play(_ game: BCDGame)
     func install(_ game: BCDGame, place: BCDInstallPlace)
@@ -156,6 +164,7 @@ struct BCDSystemStatus: Hashable {
     func verify(_ game: BCDGame)
     func pauseDownload(_ id: String)
     func resumeDownload(_ id: String)
+    func resumeRequest(for download: BCDDownload) -> BCDDownloadResume?
     func cancelDownload(_ id: String)
     func enableJIT()
     func signIn(_ store: BCDStoreFront)
@@ -233,6 +242,30 @@ struct BCDSystemStatus: Hashable {
     weak var actions: BCDActions?
 
     init(actions: BCDActions? = nil) { self.actions = actions }
+
+    /// Paused and failed are mutually exclusive. Progress and sorting may
+    /// change without changing what the player is confirming.
+    func resumeRequest(for download: BCDDownload) -> BCDDownloadResume? {
+        guard !inGame, !windowsStarting, !windowsClosing,
+              download.paused != (download.failed != nil),
+              let row = downloads.first(where: { $0.id == download.id }),
+              row.store == download.store, row.paused == download.paused, row.failed == download.failed,
+              let request = actions?.resumeRequest(for: download) else { return nil }
+        if case .afterWindows = request, !windowsRunning || stopWindows == nil { return nil }
+        return request
+    }
+
+    func confirmResume(_ download: BCDDownload, session: Int) {
+        guard let request = resumeRequest(for: download) else { return }
+        switch request {
+        case .now:
+            actions?.resumeDownload(download.id)
+        case .afterWindows(let current, let enqueue):
+            guard current == session, enqueue(), !inGame, windowsRunning,
+                  !windowsStarting, !windowsClosing else { return }
+            stopWindows?()
+        }
+    }
 
     var recent: [BCDGame] {
         games.filter { $0.lastPlayed != nil }.sorted { ($0.lastPlayed ?? .distantPast) > ($1.lastPlayed ?? .distantPast) }

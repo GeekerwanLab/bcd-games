@@ -1,4 +1,5 @@
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
+// Modified 2026-12-27 for GLaDiOS: report whether a Windows resume passed the normal Steam install checks.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 Jfishin, 125hz
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
@@ -1827,20 +1828,32 @@ final class SteamOwnedLibrary: ObservableObject {
         return plan
     }
 
+    func resumeAfterWindows(_ appID: Int) -> Bool {
+        reconcileSession()
+        guard inSession, let job = downloads[appID], job.state != .active, job.state != .queued else { return false }
+        return enqueueInstall(appID, library: nil)
+    }
+
     func install(_ appID: Int, library: String? = nil) {
-        guard Self.enabled else { return }
-        guard !deleting.contains(appID), GameMover.shared.moving == nil else { error = "Wait for the file operation to finish."; return }
-        guard signedIn else { error = "Downloading games needs a Steam sign-in."; return }
-        if active?.id == appID || queue.contains(appID) { return }
+        _ = enqueueInstall(appID, library: library)
+    }
+
+    private func enqueueInstall(_ appID: Int, library: String?) -> Bool {
+        guard Self.enabled else { return false }
+        guard !deleting.contains(appID), GameMover.shared.moving == nil else { error = "Wait for the file operation to finish."; return false }
+        guard signedIn else { error = "Downloading games needs a Steam sign-in."; return false }
+        if active?.id == appID || queue.contains(appID) { return false }
         let installed = SteamGamesModel.shared.games.first(where: { $0.id == appID })?.library
         // BCD: a place on a drive that was removed in Settings is forgotten (it can never come back under that registration).
         if let earlier = targets[appID], let name = ExternalDrives.driveName(library: earlier),
            !ExternalDrives.shared.folders.contains(where: { $0.name == name }) { setTarget(appID, nil) }
         let target = ExternalInstallTarget.select(existing: targets[appID], installed: installed, requested: library, fallback: Self.installLibrary)
-        guard SteamInstallPaths.isManaged(library: target) else { error = "The install library is invalid."; return }
+        guard SteamInstallPaths.isManaged(library: target) else { error = "The install library is invalid."; return false }
         setTarget(appID, target)
         if inSession {
-            resumeAfterSession.insert(appID); downloads[appID] = Download(state: .paused); return
+            resumeAfterSession.insert(appID)
+            downloads[appID] = Download(state: .paused)
+            return resumeAfterSession.contains(appID)
         }
         var item = downloads[appID] ?? Download(state: .queued)
         item.state = .queued
@@ -1848,6 +1861,7 @@ final class SteamOwnedLibrary: ObservableObject {
         queue.append(appID)
         startTimer()
         pump()
+        return true
     }
 
     func pause(_ appID: Int) {

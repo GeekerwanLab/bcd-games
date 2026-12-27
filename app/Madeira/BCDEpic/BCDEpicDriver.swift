@@ -1,4 +1,5 @@
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
+// Modified 2026-12-27 for GLaDiOS: propagate Epic install refusals to the Windows download confirmation.
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
@@ -51,24 +52,25 @@ extension BCDEpic: BCDContentDriver {
     // MARK: Install, play, uninstall
 
     /// `drive`: the external drive's name when the player chose External drive (2026-11-20), nil for this device.
-    func install(_ app: String, drive: String? = nil) {
-        guard Self.enabled, Self.installEnabled, BCDEpicCatalog.validAppName(app), installs[app] == nil else { return }
-        guard signedIn else { tell(BCDEpicError.signedOut.errorDescription ?? ""); return }
+    @discardableResult
+    func install(_ app: String, drive: String? = nil) -> Bool {
+        guard Self.enabled, Self.installEnabled, BCDEpicCatalog.validAppName(app), installs[app] == nil else { return false }
+        guard signedIn else { tell(BCDEpicError.signedOut.errorDescription ?? ""); return false }
         guard let item = item(app), item.kind == .game else {
             tell("尚未取得这款游戏的详细信息，请刷新游戏库后重试。")
-            return
+            return false
         }
         let title = item.title ?? app
         if let blocker = advice(app).blocker {
             tell("Can't install \(title). " + blocker)
             BCDEpicLog.write("[epic-install] refused app=\(BCDEpicLog.app(app)) before the download")
-            return
+            return false
         }
         start()
         // A job keeps the place it was asked for through pause and a restart; a resume (drive nil) keeps it too.
         if let drive, queue.job(key(app)) == nil { Self.setTarget(app, drive: drive) }
         BCDEpicLog.write("[epic-install] install asked app=\(BCDEpicLog.app(app)) place=\(Self.target(app) == nil ? "device" : "drive")")
-        queue.enqueue(key(app), title: title)
+        return queue.enqueue(key(app), title: title)
     }
 
     /// Why a game cannot be installed, and what to know before it is: for the game's page. The catalog's rules come first; once the

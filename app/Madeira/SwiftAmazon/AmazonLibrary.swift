@@ -1,4 +1,5 @@
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
+// Modified 2026-12-27 for GLaDiOS: hold confirmed resumes and wake queued downloads when Windows exits.
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // Portions copyright 2026 The Porthole authors: code taken from https://github.com/tylerkaska112/Porthole (commit 99ec315,
@@ -282,6 +283,17 @@ import UIKit
 
     // MARK: Sessions
 
+    /// Keep the existing job on the session hold until Windows has actually exited.
+    func resumeAfterWindows(_ id: String) -> Bool {
+        guard inSession, let item = downloads[id], item.state != .active, item.state != .queued else { return false }
+        // Reuse the store's sign-in error. A signed-out install returns before touching the queue.
+        guard signedIn else { install(id); return false }
+        guard game(id) != nil else { return false }
+        resumeAfterSession.insert(id)
+        downloads[id]?.state = .paused
+        return resumeAfterSession.contains(id)
+    }
+
     /// A game session is starting or ended: downloads pause for it and continue afterwards. Idempotent.
     func reconcileSession() {
         if !Self.enabled { switchedOff(); return }
@@ -296,6 +308,9 @@ import UIKit
             let resume = resumeAfterSession.sorted()
             resumeAfterSession.removeAll()
             for id in resume { install(id) }
+            // A menu answer can enqueue after current clears but before this
+            // subscriber runs. Such jobs are already queued and skip re-enqueue.
+            if signedIn { pump() }
         }
     }
 

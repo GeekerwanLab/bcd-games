@@ -1,4 +1,5 @@
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
+// Modified 2026-12-27 for GLaDiOS: resolve resume requests against the owning queue and current Windows session.
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
@@ -901,6 +902,54 @@ import os
         if amazon(.pause, id) { return }
         guard case .steam(let appID)? = BCDLiveID.parse(id) else { return }
         SteamOwnedLibrary.shared.pause(appID)
+    }
+
+    /// Progress is throttled, so the visible row can outlive its queue entry.
+    /// Check just that store's key. A confirmed retry must still have the same error.
+    func resumeRequest(for download: BCDDownload) -> BCDDownloadResume? {
+        let library = LibraryModel.shared
+        guard !library.launching, !library.desktopClosing else { return nil }
+        let enqueue: @MainActor () -> Bool
+        switch download.store {
+        case .steam:
+            let expected: SteamOwnedLibrary.Download.State = download.failed.map { .failed($0) } ?? .paused
+            guard SteamOwnedLibrary.enabled, case .steam(let id)? = BCDLiveID.parse(download.id),
+                  SteamOwnedLibrary.shared.downloads[id]?.state == expected else { return nil }
+            enqueue = { SteamOwnedLibrary.shared.resumeAfterWindows(id) }
+        case .ea:
+            let expected: EALibrary.Download.State = download.failed.map { .failed($0) } ?? .paused
+            guard EALibrary.enabled, let id = Self.eaGame(download.id),
+                  EALibrary.shared.downloads[id]?.state == expected else { return nil }
+            enqueue = { EALibrary.shared.resumeAfterWindows(id) }
+        case .amazon:
+            let expected: AmazonLibrary.Download.State = download.failed.map { .failed($0) } ?? .paused
+            guard AmazonLibrary.enabled, let id = Self.amazonGame(download.id),
+                  AmazonLibrary.shared.downloads[id]?.state == expected else { return nil }
+            enqueue = { AmazonLibrary.shared.resumeAfterWindows(id) }
+        case .epic, .gog:
+            let key: BCDContentKey
+            if download.store == .epic {
+                guard let app = BCDEpicRules.claimedApp(download.id, enabled: BCDEpic.enabled) else { return nil }
+                key = BCDEpic.shared.key(app)
+                enqueue = { BCDContentQueue.shared.canHold(key) && BCDEpic.shared.install(app) }
+            } else {
+                guard BCDGOG.enabled, let product = Self.gogProduct(download.id) else { return nil }
+                key = BCDGOG.shared.key(product)
+                enqueue = { BCDGOG.shared.resumeAfterWindows(product) }
+            }
+            let expected: BCDContentQueue.Job.State = download.failed.map { .failed($0) } ?? .paused
+            guard BCDContentQueue.shared.job(key)?.state == expected else { return nil }
+        case .local:
+            return nil
+        }
+        guard library.current != nil else { return .now }
+        guard library.activeEntry?.desktop == true, library.desktopHome else { return nil }
+        let session = LibraryModel.sessionsThisRun
+        return .afterWindows(session: session) {
+            guard enqueue() else { return false }
+            return LibraryModel.sessionsThisRun == session && library.current != nil
+                && library.activeEntry?.desktop == true && library.desktopHome && !library.launching && !library.desktopClosing
+        }
     }
 
     func resumeDownload(_ id: String) {

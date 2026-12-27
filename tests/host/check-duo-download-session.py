@@ -4,6 +4,7 @@
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Modified by BCD (thebcd69), 2026-11-11: SteamOwnedLibrary.install now takes the Steam library of an external drive.
 # Modified by BCD (thebcd69), 2026-12-04: check the achievement revision around the desktop hold.
+# Modified 2026-12-27 for GLaDiOS: exercise the checked download request at the Duo button.
 """Exercise the production desktop-state subscriber and Steam hold release offline."""
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 live = (root / "app/Madeira/BCDLiveStore.swift").read_text()
 steam = (root / "app/Madeira/SteamOwnedLibrary.swift").read_text()
+store = (root / "app/Madeira/BCDStore.swift").read_text()
 view = (root / "app/Madeira/BCDDownloadsView.swift").read_text()
 
 def method(source, signature):
@@ -28,6 +30,7 @@ subscriber = subscriber[:subscriber.index(".store(in: &watchers)")] + ".store(in
 stub = r'''
 import Foundation
 import Combine
+enum DeckMacPlayer { static let running = false }
 enum BCDDuoFeatures { static var active = true }
 enum SteamLog { static func event(_ message: String) {} }
 @MainActor final class SteamWorkshopModel {
@@ -83,8 +86,11 @@ struct Entry { var desktop = true }
 stub += method(steam, "func sessionChanged(active running:") + "\n"
 stub += method(steam, "private var sessionRunning:") + "\n"
 stub += method(steam, "func reconcileSession()") + "\n}\n"
+stub += method(store, "enum BCDDownloadResume {") + "\n"
 stub += r'''
 @MainActor final class Store {
+ var inGame = false
+ var downloads = [BCDDownload(id: "steam.11")]
  var windowsRunning = false
  var windowsStarting = false
  var windowsClosing = false
@@ -92,6 +98,10 @@ stub += r'''
  var windowsNeedsRestart = false
  var actions: Actions? = Actions()
  var stopWindows: (() -> Void)?
+'''
+stub += method(store, "func resumeRequest(for download: BCDDownload) -> BCDDownloadResume? {") + "\n"
+stub += method(store, "func confirmResume(") + "\n"
+stub += r'''
 }
 @MainActor final class Live {
  let store = Store()
@@ -106,13 +116,21 @@ stub += "func settled(_ action: () -> Void) { action() }\n"
 stub += method(live, "private func download(_ appID:") + "\n"
 stub += "func resume(_ id: Int) { download(id) }\n}\n"
 stub += r'''
-struct BCDDownload { var id: String; var paused = true; var failed: String? }
+struct BCDDownload { var id: String; var store = "steam"; var paused = true; var failed: String? }
 struct BCDGameQuestion {
  var title: String; var message: String; var confirm: String
  var destructive: Bool; var defaultCancel = false
 }
 @MainActor final class Actions {
  var events: [String] = []
+ var accept = true
+ func resumeRequest(for download: BCDDownload) -> BCDDownloadResume? {
+  .afterWindows(session: 1) {
+   guard self.accept else { return false }
+   self.resumeDownload(download.id)
+   return true
+  }
+ }
  func resumeDownload(_ id: String) { events.append("resume") }
  func pauseDownload(_ id: String) { events.append("pause") }
 }
@@ -193,6 +211,15 @@ checks = r'''
   precondition(row.store.actions?.events.isEmpty == true, "Cancel leaves Windows and downloads alone")
   row.press(); row.menu?.run?(); row.menu?.cancel()
   precondition(row.store.actions?.events == ["resume", "stop"], "queue before requesting shutdown")
+  row.press()
+  row.store.downloads.removeAll()
+  row.menu?.run?(); row.menu?.cancel()
+  row.store.downloads = [BCDDownload(id: "steam.11")]
+  row.press()
+  row.store.actions?.accept = false
+  row.menu?.run?(); row.menu?.cancel()
+  precondition(row.store.actions?.events == ["resume", "stop"], "no shutdown on removal or refusal")
+  row.store.actions?.accept = true
   row.nativeControllerNavigation = false
   row.press()
   precondition(row.menu?.question == nil && row.store.actions?.events == ["resume", "stop", "resume"], "fallback retains original Resume")
@@ -205,5 +232,5 @@ with tempfile.TemporaryDirectory() as directory:
     folder = Path(directory)
     source, binary = folder / "checks.swift", folder / "checks"
     source.write_text(stub + checks)
-    subprocess.run(["swiftc", "-parse-as-library", "-o", str(binary), str(source)], check=True)
+    subprocess.run(["nice", "-n", "17", "swiftc", "-O", "-j1", "-num-threads", "1", "-parse-as-library", "-o", str(binary), str(source)], check=True)
     subprocess.run([str(binary)], check=True)
