@@ -1,3 +1,4 @@
+// Modified 2026-12-27 for GLaDiOS. Batch by signature and invalidate stale tail reads on hide or clear.
 import Foundation
 import SwiftUI
 
@@ -34,13 +35,16 @@ final class LogStore: ObservableObject {
     // madeira-bcd: thermal transitions, logged whether or not the HUD is shown
     private var thermalObserver: NSObjectProtocol?
     private var pressureObserver: NSObjectProtocol?
-    // Signature → index into `entries` so we can update in O(1)
-    private var sigToIndex: [String: Int] = [:]
-    // Lock for sigToIndex + pending mutations
+
+    // Indices belong only to this batch. Producers never address the published rows.
+    private struct PendingBatch {
+        var rows: [LogEntry] = []
+        var index: [String: Int] = [:]
+    }
+
     private let stateLock = NSLock()
-    // Pending batched diffs to apply on main thread
-    private var pendingNew: [LogEntry] = []
-    private var pendingUpdates: [(index: Int, count: Int, lastRaw: String, lastTimestamp: Date)] = []
+    private var pending = PendingBatch()
+    private var displayGeneration: UInt = 0
     private var flushTimer: Timer?
     private var displaySuppressed = false
 
@@ -48,13 +52,15 @@ final class LogStore: ObservableObject {
         let disabled = !MadeiraConfig.flag("MADEIRA_UI_LOG_IDLE")
         let suppress = !active && !disabled
         stateLock.lock()
+        let changed = displaySuppressed != suppress
         displaySuppressed = suppress
-        if suppress {
-            pendingNew.removeAll(keepingCapacity: true)
-            pendingUpdates.removeAll(keepingCapacity: true)
+        if changed && suppress {
+            displayGeneration &+= 1
+            pending = PendingBatch()
         }
+        let generation = displayGeneration
         stateLock.unlock()
-        tail?.setDisplayPaused(suppress)
+        if changed { tail?.setDisplayPaused(suppress, generation: generation) }
         rescheduleFlush()
         fputs("[ui-log-idle] display parsing suspended=\(suppress ? 1 : 0); file capture unchanged\n", stderr)
     }
@@ -82,6 +88,12 @@ final class LogStore: ObservableObject {
         var lastRaw: String
         var count: Int
         var level: Level
+
+        mutating func record(_ raw: String, at timestamp: Date, occurrences: Int = 1) {
+            count += occurrences
+            lastTimestamp = timestamp
+            lastRaw = raw
+        }
 
         enum Level: String {
             case info = "INFO"
@@ -120,8 +132,8 @@ final class LogStore: ObservableObject {
 
         // Tail the log file. Reads everything Wine + DXMT + FEX write via
         // dprintf(STDERR_FILENO, ...), wine_log_write, etc.
-        tail = LogTail(path: logFileURL.path) { [weak self] line in
-            self?.handleRawLine(line)
+        tail = LogTail(path: logFileURL.path) { [weak self] line, generation in
+            self?.handleRawLine(line, fromTail: generation)
         }
         tail?.start()
 
@@ -223,8 +235,12 @@ final class LogStore: ObservableObject {
     }
 
     /// Called from tail-file callback (background queue) or C callback.
-    private func handleRawLine(_ raw: String) {
-        stateLock.lock(); let suppressed = displaySuppressed; stateLock.unlock()
+    private func handleRawLine(_ raw: String, fromTail: UInt? = nil) {
+        stateLock.lock()
+        // Buffered lines still belong to the reader that fetched their bytes.
+        let generation = fromTail ?? displayGeneration
+        let suppressed = displaySuppressed || generation != displayGeneration
+        stateLock.unlock()
         if suppressed { return }
         // Filter out lines we never want in UI (excessive byte spam, etc.)
         if shouldDropLine(raw) { return }
@@ -232,28 +248,18 @@ final class LogStore: ObservableObject {
         let (sig, level) = LogPattern.canonicalize(raw)
         if sig.isEmpty { return }
 
-        let now = Date()
         stateLock.lock()
-        if let idx = sigToIndex[sig] {
-            pendingUpdates.append((idx, 1, raw, now))
+        defer { stateLock.unlock() }
+        // Hiding or clearing during parsing invalidates the line, even after reopening.
+        guard !displaySuppressed, generation == displayGeneration else { return }
+        let now = Date()
+        if let i = pending.index[sig] {
+            pending.rows[i].record(raw, at: now)
         } else {
-            // Reserve an index slot — actual append happens on flush.
-            // We can't know the true index here without holding entries,
-            // so we'll resolve indices during flush.
-            let entry = LogEntry(
-                firstTimestamp: now,
-                lastTimestamp: now,
-                signature: sig,
-                lastRaw: raw,
-                count: 1,
-                level: level
-            )
-            pendingNew.append(entry)
-            // Map sig → -1 sentinel so subsequent same-sig lines from this
-            // batch get treated as new too (will be merged during flush).
-            sigToIndex[sig] = -1
+            pending.index[sig] = pending.rows.count
+            pending.rows.append(LogEntry(firstTimestamp: now, lastTimestamp: now, signature: sig,
+                                         lastRaw: raw, count: 1, level: level))
         }
-        stateLock.unlock()
     }
 
     /// Filter rules for raw lines. Anything that returns true is dropped
@@ -296,86 +302,46 @@ final class LogStore: ObservableObject {
     /// Apply pending changes to @Published entries (main thread).
     /// Runs on main thread, interval determined by uiPaused.
     private func flushPending() {
-
         stateLock.lock()
-        let newBatch = pendingNew
-        let updateBatch = pendingUpdates
-        pendingNew.removeAll(keepingCapacity: true)
-        pendingUpdates.removeAll(keepingCapacity: true)
+        let batch = pending.rows
+        pending = PendingBatch()
         stateLock.unlock()
 
-        if newBatch.isEmpty && updateBatch.isEmpty { return }
+        guard !batch.isEmpty else { return }
 
-        // Apply updates (existing entries: bump count, update timestamp)
-        for u in updateBatch {
-            // Some indices may have been the -1 sentinel — match by signature
-            if u.index < 0 || u.index >= entries.count { continue }
-            entries[u.index].count += u.count
-            entries[u.index].lastTimestamp = u.lastTimestamp
-            entries[u.index].lastRaw = u.lastRaw
-        }
-
-        // Apply news: dedup against in-batch sigs (so if 5 same-sig lines
-        // arrived in one batch, we get one entry with count=5)
-        var batchSigToBatchIdx: [String: Int] = [:]
-        var collapsedNew: [LogEntry] = []
-        for var entry in newBatch {
-            if let i = batchSigToBatchIdx[entry.signature] {
-                collapsedNew[i].count += 1
-                collapsedNew[i].lastTimestamp = entry.lastTimestamp
-                collapsedNew[i].lastRaw = entry.lastRaw
+        // Each signature occurs once in the batch. Match against the current snapshot
+        // so an eviction in the previous flush cannot redirect an update to another row.
+        var rows = entries
+        let index = Dictionary(uniqueKeysWithValues: rows.indices.map { (rows[$0].signature, $0) })
+        for entry in batch {
+            if let i = index[entry.signature] {
+                rows[i].record(entry.lastRaw, at: entry.lastTimestamp, occurrences: entry.count)
             } else {
-                // Or against the live entries list (race with this same flush)
-                if let existing = entries.firstIndex(where: { $0.signature == entry.signature }) {
-                    entries[existing].count += 1
-                    entries[existing].lastTimestamp = entry.lastTimestamp
-                    entries[existing].lastRaw = entry.lastRaw
-                    continue
-                }
-                batchSigToBatchIdx[entry.signature] = collapsedNew.count
-                collapsedNew.append(entry)
+                rows.append(entry)
             }
         }
 
-        // Append new entries. sigToIndex is read/written by handleRawLine on
-        // Wine threads, so every mutation of it here MUST hold stateLock —
-        // the unlocked writes corrupted the dictionary and threw an
-        // NSException on the wineserver thread (2026-07-03).
-        stateLock.lock()
-        for entry in collapsedNew {
-            entries.append(entry)
-            let newIndex = entries.count - 1
-            sigToIndex[entry.signature] = newIndex
+        if rows.count > maxEntries {
+            // Evict least recently seen signatures, then restore insertion order.
+            rows.sort { $0.lastTimestamp < $1.lastTimestamp }
+            rows.removeFirst(rows.count - maxEntries)
+            rows.sort { $0.firstTimestamp < $1.firstTimestamp }
         }
-
-        // Reindex if we evicted
-        if entries.count > maxEntries {
-            // Drop oldest by lastTimestamp
-            entries.sort { $0.lastTimestamp < $1.lastTimestamp }
-            let drop = entries.count - maxEntries
-            let removed = entries.prefix(drop).map { $0.signature }
-            entries.removeFirst(drop)
-            for sig in removed { sigToIndex.removeValue(forKey: sig) }
-            // Reindex remaining
-            sigToIndex.removeAll()
-            for (i, e) in entries.enumerated() { sigToIndex[e.signature] = i }
-            // Sort back to insertion order (by firstTimestamp)
-            entries.sort { $0.firstTimestamp < $1.firstTimestamp }
-            sigToIndex.removeAll()
-            for (i, e) in entries.enumerated() { sigToIndex[e.signature] = i }
-        }
-        stateLock.unlock()
+        entries = rows
     }
 
     /// Manual clear (used by UI button)
     func clear() {
         stateLock.lock()
-        sigToIndex.removeAll()
-        pendingNew.removeAll()
-        pendingUpdates.removeAll()
+        displayGeneration &+= 1
+        let generation = displayGeneration
+        pending = PendingBatch()
         stateLock.unlock()
+
+        // Atomic replacement leaves existing descriptors on the previous file.
+        let replaced = (try? "".write(to: logFileURL, atomically: true, encoding: .utf8)) != nil
+        tail?.reopen(generation: generation, fromStart: replaced)
         entries.removeAll()
-        try? "".write(to: logFileURL, atomically: true, encoding: .utf8)
     }
 
     /// Write to file (called from `log()` for Swift-side messages so they

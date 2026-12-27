@@ -1,11 +1,12 @@
+// Modified 2026-12-27 for GLaDiOS. Keep buffered lines and file cursors within a display generation.
 import Foundation
 
-/// Tails a file: opens it, seeks to end, watches for appends via DispatchSource,
+/// Tails a file: opens it, seeks to the requested offset, watches for appends via DispatchSource,
 /// reads new bytes on a background queue, splits into lines, and passes each
 /// line to a callback. Callback runs on the tail's background queue, not main.
 final class LogTail {
     private let path: String
-    private let onLine: (String) -> Void
+    private let onLine: (String, UInt) -> Void
     private var fd: Int32 = -1
     private var source: DispatchSourceFileSystemObject?
     private var pollTimer: DispatchSourceTimer?
@@ -15,10 +16,32 @@ final class LogTail {
     private var readBuffer = [UInt8](repeating: 0, count: 64 * 1024)
     private var lineBuffer: [UInt8] = []
     private var lineCursor = 0
-    private var lastSize: off_t = 0
+    private var startOffset: off_t? = 0
+    private var readScheduled = false
+    private var generation: UInt = 0
     private var displayPaused = false
+    private var running = false
 
-    func setDisplayPaused(_ paused: Bool) {
+    private func fileSize() -> off_t? {
+        var info = stat()
+        return stat(path, &info) == 0 ? info.st_size : nil
+    }
+
+    private func seekToStart() {
+        // If the boundary was unavailable, skip to EOF rather than replay hidden bytes.
+        lseek(fd, startOffset ?? 0, startOffset == nil ? SEEK_END : SEEK_SET)
+    }
+
+    private func resetCursor(_ offset: off_t?, generation: UInt) {
+        self.generation = generation
+        startOffset = offset
+        lineBuffer.removeAll(keepingCapacity: true)
+        lineCursor = 0
+    }
+
+    func setDisplayPaused(_ paused: Bool, generation: UInt) {
+        // Snapshot the boundary now. The queue may still be draining an older read.
+        let offset = paused ? 0 : fileSize()
         queue.async { [weak self] in
             guard let self, self.displayPaused != paused else { return }
             self.displayPaused = paused
@@ -26,17 +49,16 @@ final class LogTail {
                 if let s = self.source, !self.sourceSuspended { s.suspend(); self.sourceSuspended = true }
                 if let t = self.pollTimer, !self.timerSuspended { t.suspend(); self.timerSuspended = true }
             } else {
-                // Hidden lines remain in the file, but need not be parsed later.
-                if self.fd >= 0 { lseek(self.fd, 0, SEEK_END) }
-                self.lineBuffer.removeAll(keepingCapacity: true)
-                self.lineCursor = 0
+                self.resetCursor(offset, generation: generation)
+                if self.fd >= 0 { self.seekToStart() }
                 if let s = self.source, self.sourceSuspended { s.resume(); self.sourceSuspended = false }
                 if let t = self.pollTimer, self.timerSuspended { t.resume(); self.timerSuspended = false }
+                self.readAvailable()
             }
         }
     }
 
-    init(path: String, onLine: @escaping (String) -> Void) {
+    init(path: String, onLine: @escaping (String, UInt) -> Void) {
         self.path = path
         self.onLine = onLine
     }
@@ -50,7 +72,19 @@ final class LogTail {
 
     func start() {
         queue.async { [weak self] in
+            self?.running = true
             self?.openAndWatch()
+        }
+    }
+
+    func reopen(generation: UInt, fromStart: Bool) {
+        // A failed replacement must not replay the existing file.
+        let offset = fromStart ? 0 : fileSize()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.closeWatch()
+            self.resetCursor(offset, generation: generation)
+            self.openAndWatch()
         }
     }
 
@@ -58,22 +92,29 @@ final class LogTail {
         queue.async { [weak self] in
             guard let self else { return }
             self.displayPaused = false
-            if let s = self.source {
-                if self.sourceSuspended { s.resume(); self.sourceSuspended = false }
-                s.cancel()
-                self.source = nil
-            }
-            if let t = self.pollTimer {
-                if self.timerSuspended { t.resume(); self.timerSuspended = false }
-                t.cancel()
-                self.pollTimer = nil
-            }
-            // Cancel handler owns close(fdToClose) so deinit cannot leak and stop cannot double-close.
-            self.fd = -1
+            self.running = false
+            self.closeWatch()
         }
     }
 
+    private func closeWatch() {
+        if let s = source {
+            if sourceSuspended { s.resume(); sourceSuspended = false }
+            s.cancel()
+            source = nil
+        }
+        if let t = pollTimer {
+            if timerSuspended { t.resume(); timerSuspended = false }
+            t.cancel()
+            pollTimer = nil
+        }
+        // Cancel handler owns close(fdToClose) so deinit cannot leak and stop cannot double-close.
+        fd = -1
+    }
+
     private func openAndWatch() {
+        // A delayed open retry may run after a stop or a successful reopen.
+        guard running, fd < 0 else { return }
         // Open for reading; allow blocking but we'll read incrementally
         fd = open(path, O_RDONLY | O_NONBLOCK)
         if fd < 0 {
@@ -84,9 +125,7 @@ final class LogTail {
             return
         }
 
-        // Seek to start so we get the whole log (so the UI matches the file)
-        lseek(fd, 0, SEEK_SET)
-        lastSize = 0
+        seekToStart()
 
         // Watch for size growth via DispatchSource (kqueue under the hood)
         let s = DispatchSource.makeFileSystemObjectSource(
@@ -124,13 +163,19 @@ final class LogTail {
 
     private func readAvailable() {
         guard fd >= 0, !displayPaused else { return }
-        while true {
-            let n = readBuffer.withUnsafeMutableBytes { ptr in
-                read(fd, ptr.baseAddress, ptr.count)
+        let n = readBuffer.withUnsafeMutableBytes { ptr in
+            read(fd, ptr.baseAddress, ptr.count)
+        }
+        guard n > 0 else { return }
+        lineBuffer.append(contentsOf: readBuffer[0..<n])
+        flushLines()
+        // A continuous writer must not starve a queued pause or reopen.
+        if n == readBuffer.count && !readScheduled {
+            readScheduled = true
+            queue.async { [weak self] in
+                self?.readScheduled = false
+                self?.readAvailable()
             }
-            if n <= 0 { break }
-            lineBuffer.append(contentsOf: readBuffer[0..<n])
-            flushLines()
         }
     }
 
@@ -141,7 +186,7 @@ final class LogTail {
             if nlIdx > lineCursor,
                let line = String(bytes: lineBuffer[lineCursor..<nlIdx], encoding: .utf8),
                !line.isEmpty {
-                onLine(line)
+                onLine(line, generation)
             }
             lineCursor = nlIdx + 1
         }
