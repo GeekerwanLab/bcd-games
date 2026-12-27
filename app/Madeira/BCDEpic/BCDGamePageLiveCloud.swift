@@ -2,6 +2,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 
+// Modified 2026-12-27 for GLaDiOS. Invalidate pending sync results when the player turns saves off.
 import Combine
 import Foundation
 
@@ -43,6 +44,7 @@ extension BCDGamePageLive {
     func storeCloudSet(_ setting: String, to value: String, for game: BCDGame) -> Bool {
         guard setting == BCDCloudSetting.enabled, let app = storeCloudApp(game) else { return false }
         setLine(game, "env.BCD_EPIC_CLOUD", value == "1" ? "1" : "")
+        if value != "1" { BCDEpicCloud.shared.stop(app) }
         onChange?()
         if value == "1" { Task { await BCDEpicCloud.shared.check(app) } }
         return true
