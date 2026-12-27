@@ -3,9 +3,10 @@
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Modified 2026-12-27 for GLaDiOS. Isolate host preferences and verify the current Ask alert and localized prompt.
+# Modified 2026-12-27 for GLaDiOS. Compile the production offer and exercise a real memory rule in both languages.
 """Auto-tune's "Ask before trying a fix" (Porthole port, item 10; app/Madeira/AutoTuneAsk.swift). No iPhone.
 
-1. The rules, compiled with AutoTuneCore.swift and run here (tests/host/bcd_autotune_ask_checks.swift): off changes nothing; on, a
+1. The rules, compiled with AutoTuneCore.swift and AutoTune.swift (tests/host/bcd_autotune_ask_checks.swift): off changes nothing; on, a
    new fix waits for the player's yes, Not now is not asked again, Try it lets the next start have it, Undo forgets the answers.
 2. Off path, on the source: every hook goes through AutoTuneAsk, which with the switch off returns auto-tune's own values; the switch is
    a UserDefaults bool (absent: off), shown in Settings only while auto-tune is on.
@@ -60,6 +61,7 @@ else:
         prefs.write_text("""// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 GeekerwanLab
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
+@_exported import Combine
 final class UserDefaults {
     static let standard = UserDefaults()
     private var values: [String: Any] = [:]
@@ -73,11 +75,14 @@ final class UserDefaults {
         r = subprocess.run(["nice", "-n", "17", swiftc, "-O", "-j1", "-num-threads", "1", "-whole-module-optimization",
                             "-parse-as-library", "-swift-version", "5", "-o", exe, APP / "AutoTuneCore.swift",
                             APP / "AutoTuneRules.generated.swift", R / "app/GLaDiOS/Core/DeckProductText.swift",
-                            APP / "AutoTuneAsk.swift", prefs, R / "tests/host/bcd_autotune_ask_checks.swift"],
+                            APP / "AutoTune.swift", APP / "AutoTuneAsk.swift", R / "tests/host/autotune_glue_stubs.swift",
+                            prefs, R / "tests/host/bcd_autotune_ask_checks.swift"],
                            capture_output=True, text=True)
         if check("AutoTuneAsk.swift compiles with auto-tune's core and its harness", r.returncode == 0, (r.stderr or r.stdout)[-3000:]):
+            docs = Path(tmp) / "docs"
+            docs.mkdir()
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120,
-                               env={"HOME": tmp, "CFFIXED_USER_HOME": tmp, "TMPDIR": tmp})
+                               env={"HOME": tmp, "CFFIXED_USER_HOME": tmp, "TMPDIR": tmp, "AUTOTUNE_TEST_DOCS": str(docs)})
             lines = r.stdout.splitlines()
             failed = [line for line in lines if line.startswith("FAIL")]
             n = sum(line.startswith("PASS") for line in lines)
@@ -86,6 +91,9 @@ final class UserDefaults {
                   "\n".join(failed) or (r.stderr or r.stdout)[-1500:])
             check("the localized pending-fix regression ran and passed",
                   "PASS: localized ask changes only the automatic instructions" in lines)
+            check("a real memory kill waits for confirmation in both languages",
+                  all(f"PASS: {lang} memory diagnosis makes no promise before consent" in lines
+                      for lang in ("en", "zh-Hans")))
 
 # ---- 2. off path
 check("the switch is a UserDefaults bool, off while absent", 'static let key = "madeira.autotune.ask"' in ask
@@ -121,11 +129,15 @@ check("Undo only when the switch is on and lines were kept; it is the page's Und
       and "on && !offer.ask && offer.state.status == \"found\" && !offer.state.kept.isEmpty" in ask)
 check("the words: the ask's own while a fix waits, else the result's as always",
       ordered(alert, "let words = displayOffer", "} message: { offer in", "let display = words ?? offer",
-              "Text(AutoTuneAsk.asks(offer) ? AutoTuneAsk.message(display) : display.message)"))
-check("the real offer still produces the automatic wording exercised by the localized regression",
+              "let message = AutoTuneAsk.asks(offer) ? AutoTuneAsk.message(display) : display.message",
+              "display.state.candidate == nil ? Text(message) : Text(verbatim: message)"))
+check("the result and pending prompt share a renderer without rewriting complete messages",
       ordered(glue, "struct AutoTuneOffer: Equatable {", "var message: String {",
-              '"下次启动将尝试 " + c.joined(separator: "; ") + "."',
-              'if let reason { text += " " + reason }', 'text += " 请重启 GLaDiOS 后再试。"'))
+              "return message(waitingForApproval: false)", "func message(waitingForApproval: Bool)",
+              'copy.deckText("下次启动将尝试 ", "The next start tries: ")', 'text += c.joined(separator: "; ") + "."',
+              'if let reason = candidateExplanation(copy) { text += " " + reason }',
+              'copy.deckText(" 请重启 GLaDiOS 后再试。", " Restart GLaDiOS and play again.")')
+      and "offer.message(waitingForApproval: asks(offer))" in ask)
 
 # ---- 3. page, Settings, CI
 check("the game page: the waiting fix in the status line and a Try the suggested fix row (only while one waits)",
