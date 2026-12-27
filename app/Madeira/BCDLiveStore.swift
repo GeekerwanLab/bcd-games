@@ -3,6 +3,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+// Modified 2026-12-27 for GLaDiOS: refresh the selected external drive independently.
 
 import Combine
 import Foundation
@@ -618,11 +619,12 @@ import os
         system.totalDeviceBytes = space.total
         // The drive a Steam game's "External drive" install goes to (ExternalDrives.externalInstallTarget), and its free room.
         // Its free room is measured off the main thread (a sleeping drive can take a while to answer) and shown when it is known.
-        let target = ExternalDrives.shared.externalInstallTarget
+        let drives = ExternalDrives.shared
+        let target = drives.externalInstallTarget
+        for (id, space) in externalFree where drives.mounted[id] != space.root { externalFree[id] = nil }
         system.externalDriveName = target?.name
-        system.freeExternalBytes = target.flatMap { externalFree[$0.name] }
-        system.installsToExternal = target != nil && ExternalDrives.shared.steamInstallFolder?.name == target?.name
-        if let target { measureExternal(target.name, MadeiraDock.drive.appendingPathComponent(target.library)) }
+        system.freeExternalBytes = target.flatMap { measureExternal($0.name, MadeiraDock.drive.appendingPathComponent($0.library)) }
+        system.installsToExternal = target != nil && drives.steamInstallFolder?.name == target?.name
         if store.system != system { store.system = system }
     }
 
@@ -651,22 +653,39 @@ import os
         store.system.totalDeviceBytes = space.total
     }
     private var storageAsked = Date.distantPast
-    /// The external drives' free room as last measured (refreshSystem), by drive name.
-    private var externalFree: [String: Int64] = [:]
-    private var measuringExternal = false
+    /// Registrations can reuse a display name or reopen at a different mount point.
+    private struct ExternalSpace {
+        let root: URL
+        let free: Int64?
+        let request: UUID?
+    }
+    private var externalFree: [UUID: ExternalSpace] = [:]
 
-    private func measureExternal(_ name: String, _ url: URL) {
-        guard !measuringExternal else { return }
-        measuringExternal = true
-        DispatchQueue.global(qos: .utility).async {
+    /// Return the cached reading and let each mounted drive refresh independently.
+    private func measureExternal(_ name: String, _ url: URL) -> Int64? {
+        let drives = ExternalDrives.shared
+        guard let id = drives.folders.first(where: { $0.name == name })?.id,
+              let root = drives.mounted[id] else { return nil }
+        let cached = externalFree[id]
+        guard cached?.request == nil else { return cached?.free }
+        let request = UUID()
+        externalFree[id] = ExternalSpace(root: root, free: cached?.free, request: request)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             let free = url.freeSpace
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                measuringExternal = false
-                externalFree[name] = free
-                if store.system.externalDriveName == name, store.system.freeExternalBytes != free { store.system.freeExternalBytes = free }
+                // A disconnect and remount can replace even the same id and URL.
+                guard let self, self.externalFree[id]?.request == request else { return }
+                guard ExternalDrives.shared.mounted[id] == root else {
+                    self.externalFree[id] = nil
+                    return
+                }
+                self.externalFree[id] = ExternalSpace(root: root, free: free, request: nil)
+                if self.store.system.externalDriveName == name, self.store.system.freeExternalBytes != free {
+                    self.store.system.freeExternalBytes = free
+                }
             }
         }
+        return cached?.free
     }
     private var storageKey = ""
 
