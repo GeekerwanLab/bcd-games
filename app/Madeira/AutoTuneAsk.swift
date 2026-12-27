@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Present a pending auto-tune fix as a suggestion in Chinese and English.
+// Modified 2026-12-27 for GLaDiOS. Render the decision directly and localize the game-page action.
 //
 //  AutoTuneAsk.swift
 //  Madeira
@@ -90,13 +92,14 @@ enum AutoTuneAsk {
 
     /// What the result says while a fix waits.
     static func message(_ offer: AutoTuneOffer) -> String {
-        offer.message.replacingOccurrences(of: "The next start tries: ", with: "Auto-tune would try: ")
-            .replacingOccurrences(of: " Restart GLaDiOS and play again.", with: "")
-            + "\n\n选择「下次启动时尝试」并重启 GLaDiOS 后才会生效。选择「暂不」会保留当前设置和游戏详情页上的建议。"
+        offer.message(waitingForApproval: asks(offer))
     }
 
     /// The game page's words for a waiting fix.
     static func pageStatus(_ lines: [String]) -> String {
-        "Auto-tune suggests trying \(lines.joined(separator: "; ")) at the next start. Nothing changes until you choose Try the suggested fix."
+        let settings = lines.joined(separator: "; ")
+        return AutoTuneText().deckText(
+            "自动调优建议下次启动尝试 \(settings)。选择「尝试建议的修复方案」后才会生效。",
+            "Auto-tune suggests trying \(settings) at the next start. Nothing changes until you choose Try the suggested fix.")
     }
 }

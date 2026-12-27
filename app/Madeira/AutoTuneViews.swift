@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Keep game quotations in localized candidate messages verbatim.
 //
 //  AutoTuneViews.swift
 //  Madeira
@@ -91,7 +92,9 @@ struct AutoTuneAlert: ViewModifier {
             }
         } message: { offer in
             let display = words ?? offer
-            Text(AutoTuneAsk.asks(offer) ? AutoTuneAsk.message(display) : display.message)
+            let message = AutoTuneAsk.asks(offer) ? AutoTuneAsk.message(display) : display.message
+            // Candidate text is already localized. A second translation can change quoted game text.
+            display.state.candidate == nil ? Text(message) : Text(verbatim: message)
         }
     }
 

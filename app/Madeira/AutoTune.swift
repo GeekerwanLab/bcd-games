@@ -1,3 +1,4 @@
+// Modified 2026-12-27 for GLaDiOS. Localize candidate diagnostics and distinguish pending, automatic and unchanged starts.
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
@@ -611,6 +612,7 @@ enum AutoTune {
             return
         }
         let offer = AutoTuneOffer(title: m.title, windowsPath: m.windowsPath, report: report, state: after,
+                                  candidateReason: after.candidateRule.flatMap { id in rules.first { $0.id == id }?.reason },
                                   reason: (after.candidateRule ?? (after.asksSuggestion ? after.suggestionRule : nil))   // round 670 (I1): the suggestion's
                                       .flatMap { id in AutoTuneState.deckRuleReason(id) ?? rules.first { $0.id == id }?.reason })
         DispatchQueue.main.async {
@@ -632,12 +634,37 @@ enum AutoTune {
     }
 }
 
+/// The standalone dependency has no DeckLanguage. Follow the host's presentation
+/// preference and first-language policy, taking one snapshot per message.
+struct AutoTuneText {
+    let chinese: Bool
+
+    init() {
+        switch UserDefaults.standard.object(forKey: "GLaDiOS.interfaceLanguage") as? String {
+        case "zh-Hans": chinese = true
+        case "en": chinese = false
+        default:
+            let available = Bundle.main.localizations
+            if available.contains("zh-Hans") != available.contains("en") {
+                chinese = available.contains("zh-Hans")
+            } else {
+                let tag = Locale.preferredLanguages.first ?? ""
+                chinese = tag.prefix { $0 != "-" && $0 != "_" }.lowercased() == "zh"
+            }
+        }
+    }
+
+    func deckText(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+}
+
 /// What the app tells the user after a tuned session (ContentView's alert).
 struct AutoTuneOffer: Equatable {
     var title: String
     var windowsPath: String
     var report: AutoTuneReport
     var state: AutoTuneState
+    // Keep the rule's original alongside the localized explanation for a live language change.
+    var candidateReason: String?
     var reason: String?
     /// The session never came back to the library and its log does not say why.
     var ask = false
@@ -661,6 +688,11 @@ struct AutoTuneOffer: Equatable {
         }
     }
     var message: String {
+        return message(waitingForApproval: false)
+    }
+
+    func message(waitingForApproval: Bool) -> String {
+        let copy = AutoTuneText()
         if ask {
             return "上次运行《\(title)》时未能返回游戏库，日志里没有记录原因。"
                 + "自动调优将根据你的回答决定下一步尝试。"
@@ -668,12 +700,13 @@ struct AutoTuneOffer: Equatable {
         var text = ""
         // The game's own error box says more than any rule (Darksiders II: an unsupported resolution).
         if let said = report.dialogs.last(where: { $0.count > 20 }) ?? report.dialogs.last {
-            text += "游戏提示「\(said.replacingOccurrences(of: "?", with: " "))」\n\n"
+            text += copy.deckText("游戏提示「\(said)」\n\n", "The game said “\(said)”\n\n")
         }
         // Wine's own "Wine Mono is not installed" (a .NET program, Panzer Paladin): no setting helps
         // until Mono is downloaded, so say that first (the game page shows the same note).
         if report.monoMissing == true && !WineMonoModel.available {
-            text += "此游戏需要 Wine Mono（.NET）。请前往「设置 › .NET 环境」下载后重试。\n\n"
+            text += copy.deckText("此游戏需要 Wine Mono（.NET）。请前往「设置 › .NET 环境」下载后重试。\n\n",
+                                  "This game needs Wine Mono (.NET). Download it in Settings › .NET Framework and try again.\n\n")
         }
         switch state.status {
         case "found":
@@ -708,17 +741,32 @@ struct AutoTuneOffer: Equatable {
                     // Night round 2026-11-11 (T3 S3; Vampire: The Masquerade WE9D10, The Sims 2 2P7QQY and 6B98A9): the number is the device's own limit
                     // (a 4 GB phone's limit is 2347 MB, not 4 GB), read from how full the memory was when iOS closed the game.
                     let limit = Self.limitWords(peakMB: peak, memoryPct: report.memoryPct)
-                    text += "当前设备允许应用使用约 \(limit) 内存。《\(title)》的内存占用达到 \(peak) MB，已接近上限。"
-                        + "交换文件可将部分数据暂存到磁盘。\n\n"
-                } else if report.outcome == "killed", let words = Self.memoryKillWords(peakMB: report.peakMB, memoryPct: report.memoryPct) {
+                    text += copy.deckText(
+                        "当前设备允许应用使用约 \(limit) 内存。《\(title)》的内存占用达到 \(peak) MB，已接近上限。交换文件可将部分数据暂存到磁盘。\n\n",
+                        "This device allows about \(limit) per app. \(title) used \(peak) MB, close to that limit. A swap file can move some data to storage.\n\n")
+                } else if report.outcome == "killed", let words = Self.memoryKillWords(
+                    peakMB: report.peakMB, memoryPct: report.memoryPct, copy: copy) {
                     // Round 660 (M089; ET20PC, D1JV6Y, APQJ9M, ZXHNTV, GRJN0M, W9K5YR, 64NXB1: every kill at 92-100 % of the limit): the reason in words,
                     // before the lines; until now the player read only which lines BCD changed.
                     text += words + "\n\n"
                 }
-                text += c.isEmpty ? "下次启动会使用相同的设置再试一次。更新后首次启动失败有时会自行恢复。"
-                                 : "下次启动将尝试 " + c.joined(separator: "; ") + "."
-                if let reason { text += " " + reason }
-                text += " 请重启 GLaDiOS 后再试。"
+                let pending = waitingForApproval && !c.isEmpty
+                if c.isEmpty {
+                    text += copy.deckText("下次启动会使用相同的设置再试一次。更新后首次启动失败有时会自行恢复。",
+                                          "The next start uses the same settings again. The first launch after an update can fail just once.")
+                } else {
+                    text += pending ? copy.deckText("自动调优建议下次启动尝试 ", "Auto-tune would try: ")
+                                    : copy.deckText("下次启动将尝试 ", "The next start tries: ")
+                    text += c.joined(separator: "; ") + "."
+                }
+                if let reason = candidateExplanation(copy) { text += " " + reason }
+                if pending {
+                    text += copy.deckText(
+                        "\n\n选择「下次启动时尝试」并重启 GLaDiOS 后才会生效。选择「暂不」会保留当前设置和游戏详情页上的建议。",
+                        "\n\nNothing changes until you say so. Choose “Try it next start” and restart GLaDiOS to try the fix. “Not now” keeps your settings and the suggestion on the game’s page.")
+                } else {
+                    text += copy.deckText(" 请重启 GLaDiOS 后再试。", " Restart GLaDiOS and play again.")
+                }
             }
         }
         // Round 670 (owner 2026-11-18, I1): a game that played. A suggested line that did not help went back; a new suggestion is only asked.
@@ -742,11 +790,23 @@ struct AutoTuneOffer: Equatable {
         return gb == gb.rounded() ? "\(Int(gb)) GB" : String(format: "%.1f GB", gb)
     }
 
+    private func candidateExplanation(_ copy: AutoTuneText) -> String? {
+        guard let reason, let id = state.candidateRule else { return reason }
+        // Only the built-in explanation is ours. Overrides and arbitrary quotes are data.
+        if id == "swap-12gb-memory-kill-sure",
+           reason == "iOS closed the game at its memory limit; a 6144 MB swap file moves large allocations out of RAM on this device." {
+            return copy.deckText("游戏达到内存上限后被 iOS 关闭。6144 MB 的交换文件可将占用较多内存的数据暂存到磁盘。", reason)
+        }
+        if !copy.chinese, reason == AutoTuneState.deckRuleReason(id) { return candidateReason ?? reason }
+        return reason
+    }
+
     /// Round 660 (M089): a memory kill whose last footprint line was at 95 % of the limit or more, in words; nil below that or without the numbers.
-    static func memoryKillWords(peakMB: Int?, memoryPct: Int?) -> String? {
+    static func memoryKillWords(peakMB: Int?, memoryPct: Int?, copy: AutoTuneText = AutoTuneText()) -> String? {
         guard let peak = peakMB, let pct = memoryPct, (95...110).contains(pct), peak > 0 else { return nil }
-        return "游戏已用到 \(peak) MB，接近系统允许 GLaDiOS 使用的内存上限（约"
-            + " \(limitWords(peakMB: peak, memoryPct: pct))），系统因此结束了游戏。下次启动时，GLaDiOS 会尝试其他内存设置。"
+        let limit = limitWords(peakMB: peak, memoryPct: pct)
+        return copy.deckText("游戏已用到 \(peak) MB，接近系统允许 GLaDiOS 使用的内存上限（约 \(limit)），系统因此结束了游戏。",
+                             "iOS closed the game after it used \(peak) MB, close to the GLaDiOS memory limit of about \(limit).")
     }
 
     /// Night round 2026-11-11 (T1 S2): for a memory kill on a phone whose limit is about 6 GB (8 GB phones: 6143 MB), the class in words; nil for any
@@ -769,6 +829,15 @@ struct AutoTuneOffer: Equatable {
     }
 
     static func outcomeText(_ outcome: String) -> String {
+        if !AutoTuneText().chinese {
+            switch outcome {
+            case "crashed": return "crashed"
+            case "killed": return "was closed because it ran out of memory"
+            case "hung": return "stopped responding"
+            case "exited-early": return "closed shortly after launch"
+            default: return "ended"
+            }
+        }
         switch outcome {
         case "crashed": return "发生崩溃"
         case "killed": return "因内存不足被系统关闭"
