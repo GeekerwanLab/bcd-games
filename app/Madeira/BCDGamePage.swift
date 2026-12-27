@@ -9,6 +9,7 @@
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Portions copyright 2026 creeper4004: colour profiles and Settings > Appearance, from thebcd69/bcd-games pull request #27; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Modified 2026-12-27 for GLaDiOS: localize the launch check status and note separately.
+// Modified 2026-12-27 for GLaDiOS to report save omissions for both size and file count limits.
 
 import Combine
 import Foundation
@@ -386,6 +387,18 @@ struct BCDSavesBackup: Equatable {
     var files: Int
     var bytes: Int64
     var leftOut: Int
+    var chinese = false
+
+    var summary: String {
+        // Keep sub-kilobyte counts independent of the system language.
+        let size = bytes < 1_000 ? "\(bytes) B" : BCDFormat.bytes(bytes)
+        if chinese {
+            let saved = "已备份 \(files) 个文件，共 \(size)。"
+            return leftOut == 0 ? saved : saved + "因大小或数量限制，已跳过 \(leftOut) 个文件。"
+        }
+        let saved = "\(files) file\(files == 1 ? "" : "s"), \(size)."
+        return leftOut == 0 ? saved : saved + " Skipped \(leftOut) file\(leftOut == 1 ? "" : "s") due to size or file count limits."
+    }
 }
 
 /// The settings BCD recommends for a game: a tested list, or the standard one for any game.
@@ -1554,8 +1567,7 @@ struct BCDGamePending: Equatable {
         defer { busy.remove("saves") }
         do {
             let made = try await backend.backUpSaves()
-            messages["saves"] = "\(made.files) file\(made.files == 1 ? "" : "s"), \(BCDFormat.bytes(made.bytes))"
-                + (made.leftOut > 0 ? "; \(made.leftOut) very large file\(made.leftOut == 1 ? "" : "s") left out." : ".")
+            messages["saves"] = made.summary
             return made.file
         } catch {
             messages["saves"] = error.localizedDescription
