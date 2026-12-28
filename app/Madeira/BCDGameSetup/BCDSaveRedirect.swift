@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-27 for GLaDiOS. Roll back failed save folder moves and preserve location records.
+// Modified 2026-12-28 for GLaDiOS. Serialize launch repair with save folder moves.
 
 import Foundation
 
@@ -53,14 +55,20 @@ enum BCDSaveRedirect {
     // MARK: Records
 
     static func records(in folder: URL) -> [Record] {
-        (try? JSONDecoder().decode([Record].self, from: Data(contentsOf: folder.appendingPathComponent(stateName)))) ?? []
+        (try? readRecords(in: folder)) ?? []
     }
 
-    private static func save(_ list: [Record], in folder: URL) {
+    private static func readRecords(in folder: URL) throws -> [Record] {
+        do {
+            let data = try Data(contentsOf: folder.appendingPathComponent(stateName))
+            return try JSONDecoder().decode([Record].self, from: data)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+    }
+
+    private static func save(_ list: [Record], in folder: URL) throws {
         let url = folder.appendingPathComponent(stateName)
-        if list.isEmpty { try? FileManager.default.removeItem(at: url); return }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(list) { try? data.write(to: url, options: .atomic) }
+        if list.isEmpty { try FileManager.default.removeItem(at: url); return }
+        try JSONEncoder().encode(list).write(to: url, options: .atomic)
     }
 
     // MARK: Which folders may move
@@ -112,6 +120,9 @@ enum BCDSaveRedirect {
 
     // MARK: Moving
 
+    // A missing link during a move is temporary. Only the three writers share this lock.
+    private static let moveLock = NSLock()
+
     /// The relative path a link at `link` uses to reach `target` (both real places in the same container).
     static func relativePath(from link: URL, to target: URL) -> String {
         let from = link.deletingLastPathComponent().resolvingSymlinksInPath().pathComponents
@@ -140,12 +151,14 @@ enum BCDSaveRedirect {
     /// Moves the root's folder into Game Saves and leaves a relative link. Returns the files and bytes that moved.
     @discardableResult
     static func redirect(_ root: GameSaveRoot, game: String, title: String? = nil, drive: URL, folder: URL) throws -> (files: Int, bytes: Int64, place: String) {
+        moveLock.lock()
+        defer { moveLock.unlock() }
         let fm = FileManager.default
         guard isEligible(root) else { throw Failure(text: "只能移动用户目录下「文档」、Saved Games 或 AppData 中的文件夹。") }
         let source = disk(root.path, drive: drive)
         guard let attributes = try? fm.attributesOfItem(atPath: source.path) else { throw Failure(text: "此 Windows 环境中还没有这个文件夹。") }
         guard (attributes[.type] as? FileAttributeType) == .typeDirectory else { throw Failure(text: "此位置已是链接，或并非文件夹。") }
-        var list = records(in: folder)
+        var list = try readRecords(in: folder)
         guard !list.contains(where: { $0.game == game && $0.root.lowercased() == root.path.lowercased() }) else { throw Failure(text: "这个文件夹已经位于 Windows 环境以外。") }
 
         // The place: Game Saves/<game>/<name>, a number after the name when the name is taken.
@@ -161,24 +174,33 @@ enum BCDSaveRedirect {
         let measured = count(source)
         try fm.createDirectory(at: gameFolder, withIntermediateDirectories: true)
         try fm.moveItem(at: source, to: destination)
+        let place = gameFolderName + "/" + destination.lastPathComponent
+        list.append(Record(game: game, title: title, root: root.path, place: place))
+        do {
+            try save(list, in: folder)
+        } catch {
+            try fm.moveItem(at: destination, to: source)
+            throw error
+        }
         let relative = relativePath(from: source, to: destination)
         do {
             try fm.createSymbolicLink(atPath: source.path, withDestinationPath: relative)
         } catch {
-            try? fm.moveItem(at: destination, to: source)   // the way back: nothing is lost
+            try fm.moveItem(at: destination, to: source)
+            list.removeLast()
+            try save(list, in: folder)
             throw Failure(text: "无法创建链接，原因是 \(error.localizedDescription)。文件夹保留在原位置。")
         }
-        let place = gameFolderName + "/" + destination.lastPathComponent
-        list.append(Record(game: game, title: title, root: root.path, place: place))
-        save(list, in: folder)
         return (measured.files, measured.bytes, place)
     }
 
     /// Puts the folder back into the prefix: the link goes, the folder moves back to its place. Refuses when the prefix holds a
     /// folder of its own at that path (the game made a new one): neither is touched.
     static func restore(_ root: GameSaveRoot, game: String, drive: URL, folder: URL) throws {
+        moveLock.lock()
+        defer { moveLock.unlock() }
         let fm = FileManager.default
-        var list = records(in: folder)
+        var list = try readRecords(in: folder)
         guard let index = list.firstIndex(where: { $0.game == game && $0.root.lowercased() == root.path.lowercased() }) else {
             throw Failure(text: "GLaDiOS 没有这个文件夹的移动记录。")
         }
@@ -195,13 +217,26 @@ enum BCDSaveRedirect {
         } else {
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
-        try fm.moveItem(at: held, to: target)
-        list.remove(at: index)
-        save(list, in: folder)
+        var moved = false
+        do {
+            try fm.moveItem(at: held, to: target)
+            moved = true
+            list.remove(at: index)
+            try save(list, in: folder)
+        } catch {
+            if moved { try fm.moveItem(at: target, to: held) }
+            if attributes != nil {
+                let relative = relativePath(from: target, to: held)
+                try fm.createSymbolicLink(atPath: target.path, withDestinationPath: relative)
+            }
+            throw error
+        }
     }
 
     /// For a start of the game: makes again the links the prefix lost (it was reset). Returns log lines (counts, no paths).
     static func repair(game: String, drive: URL, folder: URL) -> [String] {
+        moveLock.lock()
+        defer { moveLock.unlock() }
         let fm = FileManager.default
         var made = 0, blocked = 0
         for record in records(in: folder) where record.game == game {
