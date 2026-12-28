@@ -5,6 +5,7 @@
 // Portions copyright 2026 ft7t8drgwf-wq: code taken from https://github.com/willfaust/Madeira (pull request #498)
 // under GPL-3.0-or-later and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Modified by BCD (thebcd69), 2026-12-03: queue handoff, progress replay and signing diagnostics.
+// Modified 2026-12-28 for GLaDiOS. Only announce an actual background pause.
 
 import UIKit
 import BackgroundTasks
@@ -51,6 +52,7 @@ import UserNotifications
     private var logged = 0
     private var currentName = ""
     private var latestProgress: SteamDownloadProgress?
+    private var awaitingPause = false
 
     private func log(_ line: String) {
         guard logged < 48 else { return }
@@ -116,11 +118,14 @@ import UserNotifications
 
     /// One download ended. `queueEmpty`: nothing else is waiting.
     func downloadEnded(appID: Int, name: String, outcome: Outcome, queueEmpty: Bool) {
+        let wasPausing = awaitingPause
+        awaitingPause = false
         if isBackground {
             switch outcome {
             case .completed: notify("\(name) 已就绪", body: "Steam 下载已完成。打开 GLaDiOS 即可开始游戏。")
             case .failed(let reason): notify("\(name) 下载失败", body: reason)
-            case .paused: break
+            case .paused:
+                if wasPausing, library?.resumeAfterBackgroundIDs.contains(appID) == true { notifyPaused() }
             }
         }
         guard queueEmpty else { return }
@@ -172,9 +177,8 @@ import UserNotifications
         task.expirationHandler = { [weak self, weak task] in
             DispatchQueue.main.async {
                 guard let self, let task, self.continued === task else { return }
-                self.log("continued-processing expired; pausing downloads")
-                self.library?.pauseForBackground()
-                self.notify("Steam 下载已暂停", body: "请打开 GLaDiOS 继续下载。")
+                self.log("continued-processing expired")
+                self.pauseDownloads()
                 self.finishContinued(success: false)
             }
         }
@@ -204,15 +208,29 @@ import UserNotifications
                 guard let self else { return }
                 // Continued processing keeps the app running; only pause without it.
                 if self.continued == nil {
-                    self.log("background time over; pausing downloads")
+                    self.log("background time over")
                     self.finishContinued(success: false)
-                    self.library?.pauseForBackground()
-                    self.notify("Steam 下载已暂停", body: "请打开 GLaDiOS 继续下载。")
+                    self.pauseDownloads()
                 }
                 self.endGrace()
             }
         }
         log("background grace begun continued=\(continued == nil ? 0 : 1)")
+    }
+
+    private func pauseDownloads() {
+        guard let library else { return }
+        let previous = library.resumeAfterBackgroundIDs.count
+        library.pauseForBackground()
+        guard isBackground, library.resumeAfterBackgroundIDs.count > previous else { return }
+        // Queued items are already paused. A running install may still finish despite cancellation.
+        let paused = library.resumeAfterBackgroundIDs.dropFirst(previous).contains { library.downloads[$0]?.state == .paused }
+        awaitingPause = !paused
+        if paused { notifyPaused() }
+    }
+
+    private func notifyPaused() {
+        notify("Steam 下载已暂停", body: "请打开 GLaDiOS 继续下载。")
     }
 
     private func endGrace() {

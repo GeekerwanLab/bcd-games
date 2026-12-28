@@ -26,6 +26,7 @@
 // see docs/STEAM_SIGNIN.md, "Provenance"); the integration with sign-in,
 // Madeira Dock and the library is 125hz's.
 // Modified 2026-12-28 for GLaDiOS. Protect completed Steam installs from a late Stop.
+// Modified 2026-12-28 for GLaDiOS. Resume only Steam downloads paused by background expiry.
 
 import Combine
 import CryptoKit
@@ -349,7 +350,7 @@ final class SteamOwnedLibrary: ObservableObject {
     private var cloudAccessRevision: UInt64 = 0
     private var resumeAfterSession = Set<Int>()
     /// Downloads paused because iOS ended Madeira's background time.
-    private var resumeAfterBackgroundIDs: [Int] = []
+    private(set) var resumeAfterBackgroundIDs: [Int] = []
 
     private let session = SteamSession()
     /// The app's connection is closed while a game session (or Madeira Dock) holds the account.
@@ -1504,14 +1505,20 @@ final class SteamOwnedLibrary: ObservableObject {
     /// when Madeira is active again (SteamDownloadBackground). Finished
     /// chunks are journaled, so nothing is lost.
     func pauseForBackground() {
-        if let current = active, !current.task.isCancelled {
+        let previous = resumeAfterBackgroundIDs.count
+        // run() still owns the task while registering a completed Mac game.
+        if let current = active, downloads[current.id]?.state == .active, !current.task.isCancelled {
             resumeAfterBackgroundIDs.append(current.id)
             current.task.cancel()
         }
-        resumeAfterBackgroundIDs.append(contentsOf: queue)
-        for id in queue { downloads[id]?.state = .paused }
+        for id in queue where downloads[id]?.state == .queued {
+            resumeAfterBackgroundIDs.append(id)
+            downloads[id]?.state = .paused
+        }
         queue.removeAll()
-        SteamLog.event("[steam-depot] paused for the background count=\(resumeAfterBackgroundIDs.count)")
+        let paused = resumeAfterBackgroundIDs.count - previous
+        guard paused > 0 else { return }
+        SteamLog.event("[steam-depot] paused for the background count=\(paused)")
     }
 
     func resumeAfterBackground() {
@@ -1524,7 +1531,8 @@ final class SteamOwnedLibrary: ObservableObject {
             }
             return
         }
-        let ids = resumeAfterBackgroundIDs
+        // A worker can finish despite cancellation, or its row can be removed before we return.
+        let ids = resumeAfterBackgroundIDs.filter { downloads[$0]?.state == .paused }
         resumeAfterBackgroundIDs.removeAll()
         for id in ids { install(id) }
         SteamLog.event("[steam-depot] resumed after the background count=\(ids.count)")
