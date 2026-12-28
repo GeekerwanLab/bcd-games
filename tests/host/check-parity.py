@@ -33,6 +33,7 @@ Behaviour (swiftc on the host; --require-swift makes its absence a failure):
   check-parity.py [--require-swift]
 """
 # Modified 2026-12-28 for GLaDiOS. Follow the current prompts, downloads, credits and URL dispatch.
+# Modified 2026-12-28 for GLaDiOS. Exercise background pause decisions with the actual coordinator.
 import argparse
 import importlib.util
 import os
@@ -234,7 +235,7 @@ check(r'task.updateTitle("正在下载 \(name)", subtitle: "GLaDiOS · Steam 下
       "Steam updates the Live Activity on queue handoff, replays progress and resumes on return")
 check("if isBackground { switch outcome {" in " ".join(ended.split())
       and r'case .completed: notify("\(name) 已就绪", body: "Steam 下载已完成。打开 GLaDiOS 即可开始游戏。")' in ended
-      and r'case .failed(let reason): notify("\(name) 下载失败", body: reason)' in ended and "case .paused: break" in ended
+      and r'case .failed(let reason): notify("\(name) 下载失败", body: reason)' in ended
       and 'SteamSignIn.flag("MADEIRA_DOWNLOAD_NOTIFICATIONS", default: true)' in background
       and "guard !askedNotifications, Self.notificationsEnabled else { return }" in block(background, "private func requestNotificationPermission()")
       and "guard Self.notificationsEnabled else { return }" in block(background, "private func notify("),
@@ -388,6 +389,23 @@ if not SWIFTC:
     if args.require_swift:
         check(False, "swiftc is required (--require-swift)")
 else:
+    # A user pause stays silent. A background pause depends on what the queue actually stopped.
+    # Use the same production coordinator, Swift methods and offline doubles as check-steam-library.
+    with tempfile.TemporaryDirectory(prefix="bcd-steam-background-") as tmp:
+        folder = Path(tmp)
+        coordinator = re.sub(r"^import (UIKit|BackgroundTasks|UserNotifications)$", "", background, flags=re.M)
+        (folder / "Coordinator.swift").write_text("import Foundation\n" + coordinator)
+        fixture = (R / "tests/fixtures/steam-background-lifecycle.swift").read_text()
+        methods = [block(steam, start) for start in ("func pauseForBackground()", "func resumeAfterBackground()", "func pause(_ appID: Int)")]
+        (folder / "Fixture.swift").write_text(fixture.replace("// PRODUCTION_QUEUE_METHODS", "\n".join(methods)))
+        exe = folder / "check"
+        build = subprocess.run([SWIFTC, "-j", "1", "-swift-version", "5", "-parse-as-library", str(folder / "Coordinator.swift"),
+                                str(folder / "Fixture.swift"), "-o", str(exe)], capture_output=True, text=True)
+        check(build.returncode == 0, "Steam background actions compile with the platform doubles", build.stderr[-3000:])
+        if build.returncode == 0:
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            check(run.returncode == 0, "Steam pauses, resumes and sends notices only for the right downloads", run.stderr[:2000])
+
     pure = block(downloads, "enum BCDDownloadButton: Equatable") + "\n" + block(downloads, "enum BCDDownloadNotes")
     with tempfile.TemporaryDirectory(prefix="bcd-parity-") as tmp:
         folder = Path(tmp)
