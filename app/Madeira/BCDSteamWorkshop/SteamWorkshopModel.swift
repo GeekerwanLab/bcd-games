@@ -13,6 +13,7 @@
 //  installed. Nothing runs while a game session holds the account.
 //
 
+// Modified 2026-12-28 for GLaDiOS. Keep the installed item intact while fetching its replacement.
 import Combine
 import Foundation
 
@@ -54,7 +55,12 @@ final class SteamWorkshopModel: ObservableObject {
     func reloadRecord(_ appID: UInt32) async {
         guard let steamApps = steamApps(appID) else { records[appID] = nil; return }
         records[appID] = await Task.detached(priority: .utility) {
-            SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
+            var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
+            // An ACF entry alone is not an installation. Keep stale entries out of both lists and the card.
+            for id in record.installed.keys where !record.isOnDisk(id, steamApps: steamApps) {
+                record.entries[id]?.installed = false
+            }
+            return record
         }.value
     }
 
@@ -243,27 +249,34 @@ final class SteamWorkshopModel: ObservableObject {
         let folder = SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps)
         let journal = SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps)
         let previous = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps).entries[item.id]
+        // A replacement must not remove the live files before it finishes. Keep partial
+        // payloads by manifest. Same-version repairs still reuse the installed directory.
+        let replace = previous?.installed == true && (previous?.manifest != item.content || item.content == 0)
+        let staged = replace || !FileManager.default.fileExists(atPath: folder.path)
+        let version = item.fileURL.isEmpty ? String(item.content) : UUID().uuidString
+        let destination = staged ? journal.appendingPathComponent("content-\(version)", isDirectory: true) : folder
+        // A journal key alone cannot prove that the corresponding bytes still exist.
+        // A fresh journal lets checkExisting verify and reuse actual chunks on every retry.
+        let attempt = journal.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: attempt) }
         do {
-            // A new version replaces the item's files, as Valve's client does.
-            if let previous, previous.installed, previous.manifest != item.content || item.content == 0 {
-                try? FileManager.default.removeItem(at: folder)
-            }
             let size: UInt64
             if item.content != 0 && item.fileURL.isEmpty {
                 size = try await steam.downloadWorkshopItem(appID: appID, itemID: item.id, manifestGID: item.content,
-                                                            into: folder, journalDir: journal) { [weak self] progress in
+                                                            into: destination, journalDir: attempt) { [weak self] progress in
                     Task { @MainActor in
                         if case .active = self?.jobs[item.id] { self?.jobs[item.id] = .active(progress) }
                     }
                 }
             } else {
-                size = try await Self.downloadFile(item, into: folder)
+                size = try await Self.downloadFile(item, into: destination)
             }
             try Task.checkCancellation()
             let accountID = steam.workshopAccountID
             try await Task.detached(priority: .userInitiated) {
                 var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
-                var entry = record.entries[item.id] ?? SteamWorkshopRecord.Entry()
+                guard record.entries[item.id] == previous else { throw CocoaError(.fileWriteFileExists) }
+                var entry = previous ?? SteamWorkshopRecord.Entry()
                 entry.installed = true
                 entry.size = size
                 entry.manifest = item.content
@@ -271,18 +284,49 @@ final class SteamWorkshopModel: ObservableObject {
                 entry.timeTouched = UInt32(Date().timeIntervalSince1970)
                 if entry.subscribedBy == 0 { entry.subscribedBy = accountID }
                 record.entries[item.id] = entry
-                try record.write(steamApps: steamApps)
+                try Self.publish(destination, to: folder, replacing: replace) {
+                    try record.write(steamApps: steamApps)
+                }
+                try? FileManager.default.removeItem(at: journal)
             }.value
-            jobs[item.id] = nil
+            if case .active = jobs[item.id] { jobs[item.id] = nil }
             SteamLog.event("[steam-workshop] installed app=\(appID) item=\(item.id) bytes=\(size) legacy=\(item.content == 0 || !item.fileURL.isEmpty ? 1 : 0)")
-        } catch is CancellationError {
-            jobs[item.id] = nil
         } catch {
-            if Task.isCancelled { jobs[item.id] = nil; return }
-            jobs[item.id] = .failed(SteamSignIn.message(error))
-            SteamLog.event("[steam-workshop] download failed app=\(appID) item=\(item.id) reason=\(SteamOwnedLibrary.reason(error))")
+            if error is CancellationError || Task.isCancelled {
+                // Stop may have been followed immediately by a new, queued download.
+                if case .active = jobs[item.id] { jobs[item.id] = nil }
+            } else {
+                jobs[item.id] = .failed(SteamSignIn.message(error))
+                SteamLog.event("[steam-workshop] download failed app=\(appID) item=\(item.id) reason=\(SteamOwnedLibrary.reason(error))")
+            }
         }
         await reloadRecord(appID)
+    }
+
+    /// Publish the item and its ACF entry together, restoring the old installation if the atomic record write fails.
+    private nonisolated static func publish(_ source: URL, to folder: URL, replacing: Bool, write: () throws -> Void) throws {
+        guard source != folder else { return try write() }
+        let fm = FileManager.default
+        let parent = folder.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        if replacing && fm.fileExists(atPath: folder.path) {
+            let backup = parent.appendingPathComponent(".bcd-\(UUID())", isDirectory: true)
+            _ = try fm.replaceItemAt(folder, withItemAt: source, backupItemName: backup.lastPathComponent,
+                                     options: [.withoutDeletingBackupItem, .usingNewMetadataOnly])
+            do { try write() }
+            catch {
+                _ = try fm.replaceItemAt(folder, withItemAt: backup, options: .usingNewMetadataOnly)
+                throw error
+            }
+            try? fm.removeItem(at: backup)
+        } else {
+            try fm.moveItem(at: source, to: folder)
+            do { try write() }
+            catch {
+                try fm.moveItem(at: folder, to: source)
+                throw error
+            }
+        }
     }
 
     /// An older item: one file at a Steam URL, saved in the item's folder.
