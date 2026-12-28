@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Select the session translator and pressure policy. */
 // Modified by BCD 2026-12-16 and 2026-12-17 for the isolated Wine engine trial and x64 HTML setup.
 /* Portions copyright 2026 Russell Barton: code taken from https://github.com/thebcd69/bcd-games (pull request #46 by rbarton124)
  * under GPL-3.0-or-later with the Madeira Converter Exception and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md. */
@@ -35,6 +36,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include "../../build/madeira_cfg.h"   /* ml1095: one config file */
+#include "DeckRDRTranslator.h"
 #include "../../build/bcd_epic_mask.h"   /* madeira-bcd (2026-10-22): Epic's sign-in arguments masked in the argv lines */
 #include "../../build/madeira_redact.h"   /* the arguments are logged with credential-like values redacted */
 #include "BCDGraphicsRoutes.h"   /* madeira-bcd (round 602): env.MADEIRA_D3D8 = d3d9 and env.MADEIRA_DDRAW = cnc replace Wine's d3d8.dll and ddraw.dll in syswow64 */
@@ -2246,6 +2248,11 @@ static void *wine_process_thread(void *arg) {
             LOG("Wine log file: %{public}s", logPath.UTF8String);
             /* Expose the app Documents dir to Wine code (e.g. for fex-jit-dump.bin) */
             setenv("MADEIRA_DOCS_DIR", docs.UTF8String, 1);
+            /* Publish the profile at launch, before any guest archive or op 40 query. */
+            {
+                extern void gladios_metal_pressure_begin(int enabled) __attribute__((weak_import));
+                if (gladios_metal_pressure_begin) gladios_metal_pressure_begin(madeira_cfg_bool("adaptive-gpu-pressure", 0));
+            }
             dprintf(STDERR_FILENO, "[config-dir] early MADEIRA_DOCS_DIR=%s; native bcd.cfg readers that run "
                     "before this point (wineserver start: madsync inproc-sync) use it (MADEIRA_CFG_EARLY_DOCS=0 disables)\n",
                     g_madeira_docs_early);
@@ -2754,6 +2761,7 @@ static void *wine_process_thread(void *arg) {
         LOG("Target exe: %{public}s (bundle=%{public}s)", madeira_exe, bundle_subdir);
         dprintf(STDERR_FILENO, "[WineProc] Target exe: %s (bundle=%s)\n", madeira_exe, bundle_subdir);
 
+        BOOL translatorLinksReady = YES;
         // Ensure Wine prefix has system32 directory with DLLs from bundle
         {
             NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
@@ -2762,6 +2770,8 @@ static void *wine_process_thread(void *arg) {
             NSString *sys32Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/system32"];
             NSFileManager *fm = [NSFileManager defaultManager];
 
+            NSString *rdrFEX = deck_rdr2_translator_root(bundlePath,
+                [[NSBundle mainBundle] objectForInfoDictionaryKey:@"GLaDiOSRDR2FEXSeries"], fm);
             [fm createDirectoryAtPath:sys32Dir withIntermediateDirectories:YES attributes:nil error:nil];
 
             NSArray *dlls = [fm contentsOfDirectoryAtPath:dllSource error:nil];
@@ -4102,6 +4112,12 @@ static void *wine_process_thread(void *arg) {
             madeira_mfc32(fm, [prefix stringByAppendingPathComponent:@"drive_c/windows/syswow64"],
                           NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject);
 
+            translatorLinksReady = deck_rdr2_link_translators(fm, bundlePath, prefix, rdrFEX);
+            if (gladios_rdr2_fex_active())
+                dprintf(STDERR_FILENO, "[rdr2-fex] selected Steam translator series 674c283d\n");
+            else if (rdrFEX && translatorLinksReady)
+                dprintf(STDERR_FILENO, "[rdr2-fex] using default translators for this prefix\n");
+
             /* BCD (issue #13): env.MADEIRA_VCRT_ARM64_KEY = 1 takes the session's VC++ runtime version when it is newer than
              * the marker's fixed one; the marker itself is written by the first Wine process (loader_ios.c). */
             NSString *deckRuntime = nil;
@@ -4272,7 +4288,10 @@ static void *wine_process_thread(void *arg) {
         madeira_publish_host_probe();   /* both FEX modules read it (A12/A13: FlagM, FlagM2) */
         madeira_publish_host_cores();   /* both FEX modules read it (CPUID logical core count) */
 
-        if (setjmp(wine_ios_exit_jmpbuf) == 0) {
+        if (!translatorLinksReady) {
+            dprintf(STDERR_FILENO, "[rdr2-fex] inconsistent module links, stopping before launch / 转译器链接不一致，已停止启动\n");
+            wine_ios_exit_code = 1;
+        } else if (setjmp(wine_ios_exit_jmpbuf) == 0) {
             __wine_main(argc, argv);
             dprintf(STDERR_FILENO, "[WineProc] __wine_main returned normally\n");
         } else {
@@ -4360,6 +4379,7 @@ static void wine_session_end(void)
     unsetenv("MADEIRA_CPU_COUNT"); unsetenv("DXMT_D9_ANISO_LIMIT");
     unsetenv("FEX_X87REDUCEDPRECISION");   /* ml1184 */
     unsetenv("MADEIRA_FEX_HOST_INHERIT");
+    deck_rdr2_translator_reset();
     unsetenv("MADEIRA_DINPUT_PAD");        /* ml1240 */
     unsetenv("MADEIRA_FEX_AVX"); unsetenv("MADEIRA_FRAMEGEN");   /* ml1184 */
     unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
@@ -4414,6 +4434,7 @@ static void wine_session_end(void)
     unsetenv("MADEIRA_PRESENT_FX"); unsetenv("MADEIRA_FRAMEGEN_GATE");   /* madeira-bcd: likewise (present-fx; winemetal reads them anew, */
     unsetenv("MADEIRA_FRAMEGEN_GPU_GUARD"); unsetenv("MADEIRA_FRAMEGEN_STALL_MS");   /* madeira_fgl_session_reset) */
     unsetenv("MADEIRA_POOL_CODE_FOREGROUND"); /* madeira-bcd: likewise (the code-buffer policy) */
+    unsetenv("MADEIRA_POOL_SPLIT_BUDGET"); /* per-session split-pool headroom */
     unsetenv("MADEIRA_POOL_CARVE_MERGE"); /* madeira-bcd: likewise (the code-buffer merge) */
     unsetenv("MADEIRA_UBI_CEF"); /* madeira-bcd: likewise (a game's own 0 must not reach a later game) */
     unsetenv("MADEIRA_KILL_REAP"); /* madeira-bcd: likewise (the game starter's ended copy) */

@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Track retiring texture heaps and instrument replay. */
 /* Portions copyright 2026 noralstat: multi-argument ExecuteIndirect from CPU-written records (indirect-expand), from
  * thebcd69/bcd-games pull request #67 (GPL-3.0-only). See THIRD-PARTY-NOTICES.md. */
 /* Portions copyright 2026 spitefulowl and 125hz: code taken from https://github.com/willfaust/Madeira (pull requests #462 and #516)
@@ -527,7 +528,7 @@ struct mad_device {
     obj_handle_t ds_scratch; UINT64 ds_scratch_size;   /* staging for depth/stencil aspect copies (exec_copy_aspect) */
     struct mad_texheap { obj_handle_t heap; UINT64 size; struct mad_hblk { UINT64 off, size; } *fl; unsigned nfl, fl_cap; } *theaps;
     unsigned ntheaps, theaps_cap;
-    struct mad_hret { unsigned heap; UINT64 off, size, serial; } *hret; unsigned nhret, hret_cap;
+    struct mad_hret { unsigned heap; UINT64 off, size, serial; } *hret; unsigned nhret, hret_cap, hp_blocks;   /* hp_blocks counts allocated and retiring blocks */
     struct mad_mhret { obj_handle_t heap; UINT64 serial; void *mem; obj_handle_t obj; } *mhret; unsigned nmhret, mhret_cap;   /* ml1148: Metal heaps waiting for the GPU; obj: a released texture (build 666, mad_release_after_gpu) */
     struct { UINT32 value[4]; obj_handle_t buf; } fillpat[32]; unsigned nfillpat; SRWLOCK fillpat_lock;   /* ml1151: exact UAV clear patterns (a 16-byte period) */
     obj_handle_t k_lib, k_tind_pso, k_ring; UINT64 k_ring_pos; int k_state; SRWLOCK k_lock;   /* madeira-bcd: helper kernels (mad_kernels.metal) */
@@ -2329,6 +2330,14 @@ DEFINE_GUID(IID_ID3D12GraphicsCommandList8, 0xee936ef9, 0x599d, 0x4d28, 0x93, 0x
 #define MAD_ROOT_PARAM_MAX 64
 #define MAD_ROOT_RANGE_MAX 32        /* ml1009: the OLD fixed cap; now only a log reference */
 #define MAD_ROOT_RANGE_SANE 8192     /* ml1009: refuse-a-corrupt-blob bound, not a capability limit */
+/* Optional, immutable binding locations within the root signature. Never
+ * store a descriptor, a GPU address or a resource here. Space zero, the
+ * common stage masks and low registers cover the hot path. */
+#define MAD_AIR_INDEX_REGS 32u
+struct mad_air_index {
+    UINT16 entries[3][4][MAD_AIR_INDEX_REGS];
+};
+
 /* The parsed root signature, not the blob. The converter needs the layout at
  * pipeline creation, and re-parsing the blob there would mean keeping the
  * application's memory alive for the object's whole life. */
@@ -2347,6 +2356,7 @@ struct mad_rootsig {
      * names), so a bigger fixed guess would only move the wall. */
     struct madeira_ir_root_range *ranges;
     UINT nparams, nranges;
+    const struct mad_air_index *air_index;
     struct madeira_ir_static_sampler samplers[32];
     UINT nsamplers;
     /* ml923: the converter reserves one implicit descriptor-table slot at the
@@ -8972,6 +8982,96 @@ static UINT mad_air_param_type(UINT air_type) {
     }
 }
 
+/* 0 = absent, 0xffff = always use the normal scan. The other entries encode
+ * a 6-bit root number and a 10-bit table offset, plus one. This table is
+ * built once before publishing the signature and has no invalidation path. */
+static const unsigned mad_air_index_masks[] = {
+    ~0u,
+    (1u << MADEIRA_IR_VIS_ALL) | (1u << MADEIRA_IR_VIS_PIXEL),
+    (1u << MADEIRA_IR_VIS_ALL) | (1u << MADEIRA_IR_VIS_VERTEX) | (1u << MADEIRA_IR_VIS_GEOMETRY)
+};
+
+static void mad_air_index_build(const struct mad_rootsig *rs, struct mad_air_index *map) {
+    for (unsigned i = 0; i < rs->nparams && i < MAD_ROOT_PARAM_MAX; i++) {
+        const struct madeira_ir_root_param *p = &rs->params[i];
+        unsigned vis = p->visibility < 32 ? (1u << p->visibility) : ~0u;
+        unsigned running = 0;
+        if (p->type != MADEIRA_IR_PARAM_TABLE) {
+            /* A constant or a root descriptor can shadow a later range. */
+            UINT reg = p->shader_register;
+            if (p->register_space || reg >= MAD_AIR_INDEX_REGS) continue;
+            for (unsigned t = 0; t < 4; t++) {
+                if (p->type != mad_air_param_type(t) &&
+                    !(t == MADEIRA_IR_AIR_CBV && p->type == MADEIRA_IR_PARAM_CONSTANTS)) continue;
+                for (unsigned m = 0; m < 3; m++) {
+                    UINT16 *slot = &map->entries[m][t][reg];
+                    if (!*slot && (mad_air_index_masks[m] & vis)) *slot = 0xffff;
+                }
+            }
+            continue;
+        }
+        for (unsigned j = 0; j < p->num_ranges; j++) {
+            unsigned ri = p->first_range + j;
+            if (ri >= rs->nranges) break;
+            const struct madeira_ir_root_range *r = &rs->ranges[ri];
+            UINT off = r->table_offset == ~0u ? running : r->table_offset;
+            if (r->num_descriptors != ~0u) running = off + r->num_descriptors;
+            if (r->register_space || r->base_register >= MAD_AIR_INDEX_REGS) continue;
+            unsigned t;
+            for (t = 0; t < 4; t++) if (mad_air_range_type(t) == r->range_type) break;
+            if (t == 4) continue;
+            UINT end = r->num_descriptors == ~0u ? MAD_AIR_INDEX_REGS : r->base_register + r->num_descriptors;
+            if (end > MAD_AIR_INDEX_REGS) end = MAD_AIR_INDEX_REGS;
+            for (unsigned m = 0; m < 3; m++) {
+                if (!(mad_air_index_masks[m] & vis)) continue;
+                for (UINT reg = r->base_register; reg < end; reg++) {
+                    UINT16 *slot = &map->entries[m][t][reg];
+                    UINT idx = off + (reg - r->base_register);
+                    if (!*slot) *slot = i < 64 && idx < 1022 ? (UINT16)(1 + (i << 10) + idx) : 0xffff;
+                }
+            }
+        }
+    }
+}
+
+static inline UINT mad_air_index_lookup(const struct mad_air_index *map,
+                                        const struct madeira_ir_air_range *rg, unsigned vis) {
+    if (!map || rg->space || rg->lower_bound >= MAD_AIR_INDEX_REGS || rg->type >= 4) return 0;
+    unsigned m = vis == mad_air_index_masks[0] ? 0 : vis == mad_air_index_masks[1] ? 1 :
+                 vis == mad_air_index_masks[2] ? 2 : 3;
+    if (m == 3) return 0;
+    UINT code = map->entries[m][rg->type][rg->lower_bound];
+    return code == 0xffff ? 0 : code;
+}
+
+static int mad_air_index_on(void) {
+    static int enabled = -1;
+    int v = __atomic_load_n(&enabled, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        v = mad_cfg_int_pe("d3d12-air-index", 0) == 1;
+        __atomic_store_n(&enabled, v, __ATOMIC_RELEASE);
+    }
+    return v;
+}
+
+static inline int mad_air_read_slot(struct mad_exec *e, const UINT64 *root,
+                                    const struct madeira_ir_air_range *rg, UINT i, UINT idx,
+                                    struct mad_descriptor *desc, const char **why) {
+    UINT64 table_gpu, slot_gpu, byte_off;
+    struct mad_heap *h;
+    table_gpu = root[i];
+    if (!table_gpu) { *why = "descriptor table root argument never set"; return 0; }
+    h = (rg->type == MADEIRA_IR_AIR_SAMPLER) ? e->smp : e->srv;
+    if (!h || !h->cpu || !h->gpu_address) { *why = "the matching descriptor heap is not bound"; return 0; }
+    slot_gpu = table_gpu + (UINT64)idx * sizeof(struct mad_descriptor);
+    if (slot_gpu < h->gpu_address) { *why = "descriptor address below the bound heap"; return 0; }
+    byte_off = slot_gpu - h->gpu_address;
+    if (byte_off % sizeof(struct mad_descriptor)) { *why = "descriptor address is not slot-aligned"; return 0; }
+    if (byte_off / sizeof(struct mad_descriptor) >= h->count) { *why = "descriptor address past the end of the heap"; return 0; }
+    *desc = h->cpu[byte_off / sizeof(struct mad_descriptor)];
+    return 1;
+}
+
 /* Resolve one declaration range against the root signature.
  *
  * Exactly one of *desc (a descriptor read out of the bound heap) or *direct_va
@@ -8988,6 +9088,10 @@ static int mad_air_resolve(struct mad_exec *e, const struct mad_rootsig *rs, con
     *direct_va = 0;
     memset(desc, 0, sizeof *desc);
     if (!rs) { *why = "no root signature bound"; return 0; }
+    if (rs->air_index) {
+        UINT code = mad_air_index_lookup(rs->air_index, rg, vis_mask);
+        if (code) return mad_air_read_slot(e, root, rg, (code - 1) >> 10, (code - 1) & 1023, desc, why);
+    }
 
     for (i = 0; i < rs->nparams && i < MAD_ROOT_PARAM_MAX; i++) {
         const struct madeira_ir_root_param *pp = &rs->params[i];
@@ -9011,9 +9115,6 @@ static int mad_air_resolve(struct mad_exec *e, const struct mad_rootsig *rs, con
             for (j = 0; j < pp->num_ranges; j++) {
                 unsigned ri = pp->first_range + j;
                 const struct madeira_ir_root_range *rr;
-                UINT64 table_gpu, slot_gpu;
-                struct mad_heap *h;
-                UINT64 byte_off;
                 UINT idx, range_off;
                 if (ri >= rs->nranges) break;   /* ml1009: ranges are blob-sized now */
                 rr = &rs->ranges[ri];
@@ -9026,17 +9127,7 @@ static int mad_air_resolve(struct mad_exec *e, const struct mad_rootsig *rs, con
                     rg->lower_bound >= rr->base_register + rr->num_descriptors) continue;
 
                 idx = range_off + (rg->lower_bound - rr->base_register);
-                table_gpu = root[i];
-                if (!table_gpu) { *why = "descriptor table root argument never set"; return 0; }
-                h = (rg->type == MADEIRA_IR_AIR_SAMPLER) ? e->smp : e->srv;
-                if (!h || !h->cpu || !h->gpu_address) { *why = "the matching descriptor heap is not bound"; return 0; }
-                slot_gpu = table_gpu + (UINT64)idx * sizeof(struct mad_descriptor);
-                if (slot_gpu < h->gpu_address) { *why = "descriptor address below the bound heap"; return 0; }
-                byte_off = slot_gpu - h->gpu_address;
-                if (byte_off % sizeof(struct mad_descriptor)) { *why = "descriptor address is not slot-aligned"; return 0; }
-                if (byte_off / sizeof(struct mad_descriptor) >= h->count) { *why = "descriptor address past the end of the heap"; return 0; }
-                *desc = h->cpu[byte_off / sizeof(struct mad_descriptor)];
-                return 1;
+                return mad_air_read_slot(e, root, rg, i, idx, desc, why);
             }
             continue;
         }
@@ -9186,7 +9277,7 @@ static int mad_rs_on(void) {
     if (g_replay_split < 0) {
         g_replay_split = mad_cfg_int_pe("replay-split", 0) ? 1 : 0;
         if (g_replay_split)
-            d3d12_log("[madeira-d3d12] replay-split = 1: [perf] replay split lines time ExecuteCommandLists by step and command kind\n");
+            d3d12_log("[madeira-d3d12] replay-split = 1: [perf] replay split lines time ExecuteCommandLists by step and command kind (spikes v2: us, command counts)\n");
     }
     return g_replay_split > 0;
 }
@@ -9235,7 +9326,9 @@ static void mad_rs_report(double presents) {
         double nall = 0.0, oall = 0.0;
         int any = 0;
         pos = snprintf(buf, sizeof buf, "[perf] replay spikes per frame (over %d us):", MAD_RS_SLOW_US);
-        for (b = 0; b < RS_N; b++) { nall += cnt[b]; oall += over[b]; }
+        /* Only mad_rs_bucket() events are checked against rs_slow. Exclude list
+         * timings and the argument table cost already included in commands. */
+        for (b = RS_DRAW; b <= RS_STATE; b++) { nall += cnt[b]; oall += over[b]; }
         for (k = 0; k < 4; k++) {
             int best = -1;
             for (b = 0; b < RS_N; b++) {
@@ -9244,7 +9337,7 @@ static void mad_rs_report(double presents) {
             }
             if (best < 0) break;
             pos += snprintf(buf + pos, sizeof buf - pos, " %s max %.0f us %ld of %ld (%.1f%%)",
-                            g_rs_names[best], 1000.0 * (double)mx[best] / tf,
+                            g_rs_names[best], 1000000.0 * (double)mx[best] / tf,
                             (long)over[best], (long)cnt[best],
                             cnt[best] ? 100.0 * (double)over[best] / (double)cnt[best] : 0.0);
             mx[best] = 0;
@@ -16864,12 +16957,12 @@ static void mad_acct(struct mad_resource *r, unsigned cat, UINT64 bytes, int sig
 #define MAD_HP_MAX_TEX    (2ull << 20)
 static UINT64 mad_gpu_completed(struct mad_device *d);
 /* lock held: put a block back, keeping the list sorted and coalesced */
-static void mad_hp_free_locked(struct mad_texheap *h, UINT64 off, UINT64 size) {
+static int mad_hp_free_locked(struct mad_texheap *h, UINT64 off, UINT64 size) {
     unsigned i;
     for (i = 0; i < h->nfl && h->fl[i].off < off; i++) ;
     if (i > 0 && h->fl[i - 1].off + h->fl[i - 1].size == off) { h->fl[i - 1].size += size; off = h->fl[i - 1].off; size = h->fl[i - 1].size; i--; }
     else {
-        if (!mad_grow((void **)&h->fl, &h->fl_cap, h->nfl + 1, sizeof *h->fl)) return;
+        if (!mad_grow((void **)&h->fl, &h->fl_cap, h->nfl + 1, sizeof *h->fl)) return 0;
         memmove(&h->fl[i + 1], &h->fl[i], (h->nfl - i) * sizeof *h->fl);
         h->fl[i].off = off; h->fl[i].size = size; h->nfl++;
     }
@@ -16877,6 +16970,7 @@ static void mad_hp_free_locked(struct mad_texheap *h, UINT64 off, UINT64 size) {
         h->fl[i].size += h->fl[i + 1].size;
         memmove(&h->fl[i + 1], &h->fl[i + 2], (h->nfl - i - 2) * sizeof *h->fl); h->nfl--;
     }
+    return 1;
 }
 /* ml1148: a D3D12 heap's Metal heap is released only once the GPU has finished
  * every command buffer committed before the application released it, with two
@@ -16889,7 +16983,7 @@ static void mad_hp_free_locked(struct mad_texheap *h, UINT64 off, UINT64 size) {
  * that releases hundreds of textures a frame (now on this list, mad_release_after_gpu) would have outgrown the once-a-frame reclaim.
  * Textures go first, then heaps and buffer storage, against one reading of the GPU's progress: a placed texture is queued no later
  * than its heap, so it is still released before the heap, as when it was released at once. */
-static void mad_hp_reclaim_locked(struct mad_device *d);
+static void mad_hp_reclaim_locked(struct mad_device *d, int allocating);
 static void mad_lzh_clear(obj_handle_t device);
 static void mad_buf_slab_free_blk_locked(struct mad_buf_slab *s, UINT64 off, UINT64 size) {
     unsigned i = 0;
@@ -17108,7 +17202,7 @@ static void mad_mheap_reclaim(struct mad_device *d, int all) {
                 }
             }
             EnterCriticalSection(&d->heap_lock);
-            mad_hp_reclaim_locked(d);
+            mad_hp_reclaim_locked(d, 0);
             LeaveCriticalSection(&d->heap_lock);
         }
         mad_buf_sub_reclaim(d, 0, pr);
@@ -17165,18 +17259,23 @@ static void mad_release_after_gpu(struct mad_device *d, obj_handle_t obj) {
     }
     if (!queued) NSObject_release(obj);
 }
-static void mad_hp_reclaim_locked(struct mad_device *d) {
+static void mad_hp_reclaim_locked(struct mad_device *d, int allocating) {
     UINT64 done = mad_gpu_completed(d); unsigned i = 0, hi, empty_seen = 0;
     int pr = mad_deep_pressure_now();
-    unsigned keep_empty = (pr >= 2) ? 0u : 1u;
+    /* A pending allocation can reuse an empty heap immediately. Retiring it
+     * here would keep it resident for two more GPU serials and create another. */
+    unsigned keep_empty = allocating || pr < 2 ? 1u : 0u;
     while (i < d->nhret) {
-        if (d->hret[i].serial <= done) {
-            mad_hp_free_locked(&d->theaps[d->hret[i].heap], d->hret[i].off, d->hret[i].size);
+        /* If a new free span needs memory, keep the block charged and
+         * queued until its insertion succeeds. */
+        if (d->hret[i].serial <= done &&
+            mad_hp_free_locked(&d->theaps[d->hret[i].heap], d->hret[i].off, d->hret[i].size)) {
+            d->hp_blocks--;
             InterlockedExchangeAdd64(&d->hp_live_bytes, -(LONG64)d->hret[i].size);
             d->hret[i] = d->hret[--d->nhret];
         } else i++;
     }
-    /* OptD3D12Deep: return completely idle 64 MB texture heaps (keep 1 warm when pressure < 2) */
+    /* Only whole, completely idle heaps can leave the allocator. */
     for (hi = 0; hi < d->ntheaps; hi++) {
         struct mad_texheap *h = &d->theaps[hi];
         if (!h->heap || !h->size) continue;
@@ -17184,7 +17283,7 @@ static void mad_hp_reclaim_locked(struct mad_device *d) {
             if (empty_seen < keep_empty) { empty_seen++; continue; }
             if (mad_grow((void **)&d->mhret, &d->mhret_cap, d->nmhret + 1, sizeof *d->mhret)) {
                 struct mad_mhret *me = &d->mhret[d->nmhret++];
-                me->heap = h->heap; me->mem = NULL; me->obj = 0; me->serial = (UINT64)d->gpu_serial;
+                me->heap = h->heap; me->mem = NULL; me->obj = 0; me->serial = (UINT64)__atomic_load_n(&d->gpu_serial, __ATOMIC_ACQUIRE);
                 InterlockedExchangeAdd64(&d->hp_total_bytes, -(LONG64)h->size);
                 d3d12_log("[madeira-d3d12] ml1072 idle texture heap #%u returned (%llu MB; pr=%d, %lld MB remain)\n",
                           hi + 1, (unsigned long long)(h->size >> 20), pr, (long long)(d->hp_total_bytes >> 20));
@@ -17193,12 +17292,30 @@ static void mad_hp_reclaim_locked(struct mad_device *d) {
         }
     }
 }
-/* Returns the heap index or -1; *off is the placed offset. */
-static int mad_hp_alloc(struct mad_device *d, UINT64 size, UINT64 align, UINT64 *off) {
+/* Only change the growth quantum for the runtime's small, sampled textures.
+ * A full 64 MiB allocation can exhaust the last few MiB in a scene transition.
+ * Opt in per game. Completed GPU serials still govern all block reuse. */
+static UINT64 mad_hp_heap_bytes(void) {
+    static int mb;
+    int value = __atomic_load_n(&mb, __ATOMIC_ACQUIRE);
+    if (!value) {
+        long long choice = mad_cfg_int_pe("d3d12-texture-heap-mb", 64);
+        value = (choice == 8 || choice == 16 || choice == 32) ? (int)choice : (int)(MAD_HP_HEAP_BYTES >> 20);
+        __atomic_store_n(&mb, value, __ATOMIC_RELEASE);
+    }
+    return (UINT64)value << 20;
+}
+/* Return both the index and the Metal handle under heap_lock. Another thread can
+ * grow and relocate the slot array after unlock. The allocated block keeps this
+ * heap nonempty until mad_hp_release and the matching GPU completion. */
+static int mad_hp_alloc(struct mad_device *d, UINT64 size, UINT64 align, UINT64 *off, obj_handle_t *out_heap) {
     unsigned hi, bi; int found = -1, empty_slot = -1;
     if (!align) align = 1;
     EnterCriticalSection(&d->heap_lock);
-    mad_hp_reclaim_locked(d);
+    mad_hp_reclaim_locked(d, 1);
+    /* Reserve one retirement slot per outstanding block. Release cannot
+     * fail, even when all the blocks are returned before the GPU advances. */
+    if (!mad_grow((void **)&d->hret, &d->hret_cap, d->hp_blocks + 1, sizeof *d->hret)) goto out;
     for (hi = 0; hi < d->ntheaps && found < 0; hi++) {
         struct mad_texheap *h = &d->theaps[hi];
         if (!h->heap) { if (empty_slot < 0) empty_slot = (int)hi; continue; }
@@ -17206,48 +17323,55 @@ static int mad_hp_alloc(struct mad_device *d, UINT64 size, UINT64 align, UINT64 
             UINT64 a = (h->fl[bi].off + align - 1) & ~(align - 1);
             if (a + size <= h->fl[bi].off + h->fl[bi].size) {
                 UINT64 head = a - h->fl[bi].off, tail = (h->fl[bi].off + h->fl[bi].size) - (a + size);
-                UINT64 boff = h->fl[bi].off, bsize = h->fl[bi].size;
+                UINT64 boff = h->fl[bi].off;
+                /* Splitting one free span into two requires one extra slot. */
+                if (head && tail && !mad_grow((void **)&h->fl, &h->fl_cap, h->nfl + 1, sizeof *h->fl)) continue;
                 memmove(&h->fl[bi], &h->fl[bi + 1], (h->nfl - bi - 1) * sizeof *h->fl); h->nfl--;
                 if (head) mad_hp_free_locked(h, boff, head);
                 if (tail) mad_hp_free_locked(h, a + size, tail);
-                (void)bsize;
                 *off = a; found = (int)hi; break;
             }
         }
     }
     if (found < 0) {
-        UINT64 hs = size > MAD_HP_HEAP_BYTES ? size : MAD_HP_HEAP_BYTES;
-        obj_handle_t heap = MTLDevice_newPlacementHeap(d->mtl_device, hs, WMTResourceStorageModePrivate);
-        int slot_ok = (empty_slot >= 0) || mad_grow((void **)&d->theaps, &d->theaps_cap, d->ntheaps + 1, sizeof *d->theaps);
-        if (heap && slot_ok) {
-            unsigned idx = (empty_slot >= 0) ? (unsigned)empty_slot : d->ntheaps++;
-            struct mad_texheap *h = &d->theaps[idx];
-            struct mad_hblk *old_fl = h->fl; unsigned old_cap = h->fl_cap;
-            memset(h, 0, sizeof *h);
-            h->fl = old_fl; h->fl_cap = old_cap;
-            h->heap = heap; h->size = hs;
-            mad_hp_free_locked(h, 0, hs);
-            mad_resident(d, heap);   /* residency follows the heap, not its textures */
+        UINT64 hs = mad_hp_heap_bytes();
+        unsigned idx = empty_slot >= 0 ? (unsigned)empty_slot : d->ntheaps;
+        struct mad_texheap *h;
+        obj_handle_t heap;
+        if (hs < size) hs = size;
+        if (empty_slot < 0 && !mad_grow((void **)&d->theaps, &d->theaps_cap, idx + 1, sizeof *d->theaps)) goto out;
+        h = &d->theaps[idx];
+        /* An appended slot is uninitialized realloc storage. Only a reclaimed
+         * slot owns an old free list. Reserve the tail before publishing it. */
+        if (empty_slot < 0) memset(h, 0, sizeof *h);
+        heap = MTLDevice_newPlacementHeap(d->mtl_device, hs, WMTResourceStorageModePrivate);
+        if (heap && (hs == size || mad_grow((void **)&h->fl, &h->fl_cap, 1, sizeof *h->fl))) {
+            if (empty_slot < 0) d->ntheaps++;
+            h->heap = heap; h->size = hs; h->nfl = 0;
+            if (hs > size) mad_hp_free_locked(h, size, hs - size);
+            mad_resident(d, heap);
             InterlockedExchangeAdd64(&d->hp_total_bytes, (LONG64)hs);
             found = (int)idx;
-            /* the whole heap is free, so the first block fits by construction */
-            memmove(&h->fl[0], &h->fl[1], (h->nfl - 1) * sizeof *h->fl); h->nfl--;
-            if (hs > size) mad_hp_free_locked(h, size, hs - size);
             *off = 0;
             d3d12_log("[madeira-d3d12] ml1072 texture heap #%u created (%llu MB; %lld MB in heaps, %ld small textures placed so far)\n",
                       idx + 1, (unsigned long long)(hs >> 20), (long long)(d->hp_total_bytes >> 20), d->hp_textures);
         } else if (heap) NSObject_release(heap);
     }
-    if (found >= 0) InterlockedExchangeAdd64(&d->hp_live_bytes, (LONG64)size);
+    if (found >= 0) {
+        d->hp_blocks++;
+        *out_heap = d->theaps[found].heap;
+        InterlockedExchangeAdd64(&d->hp_live_bytes, (LONG64)size);
+    }
+out:
     LeaveCriticalSection(&d->heap_lock);
     return found;
 }
 static void mad_hp_release(struct mad_device *d, struct mad_resource *r) {
+    struct mad_hret *e;
     EnterCriticalSection(&d->heap_lock);
-    if (mad_grow((void **)&d->hret, &d->hret_cap, d->nhret + 1, sizeof *d->hret)) {
-        struct mad_hret *e = &d->hret[d->nhret++];
-        e->heap = r->hp_heap; e->off = r->hp_off; e->size = r->hp_size; e->serial = (UINT64)d->gpu_serial;
-    }
+    e = &d->hret[d->nhret++];   /* mad_hp_alloc reserved this slot */
+    e->heap = r->hp_heap; e->off = r->hp_off; e->size = r->hp_size;
+    e->serial = (UINT64)__atomic_load_n(&d->gpu_serial, __ATOMIC_ACQUIRE);
     LeaveCriticalSection(&d->heap_lock);
 }
 
@@ -19669,12 +19793,13 @@ static ULONG STDMETHODCALLTYPE res_Release(ID3D12Resource *This) {
             mad_buf_sub_free(r->owner, r);
         } else if (r->buffer && !r->placed_heap) mad_unresident(r->owner, r->buffer);
         if (r->texture && !r->borrowed && !r->hp_used && !r->placed_heap && !r->is_memoryless) mad_unresident(r->owner, r->texture);
-        if (r->hp_used && r->owner) mad_hp_release(r->owner, r);   /* ml1072: block returns after the GPU is done with it */
         { unsigned k; for (k = 0; k < r->nview_old; k++) free(r->view_old[k]); free(r->tview); free(r->tvh); free(r->xview); }
         /* build 1006 (SILENT HILL f WWZFFK, 1NGHAM, B5J5QK: AGXG19FamilyBuffer freed before IOGPUMetalCommandBufferStorageReset):
          * defer r->buffer via mad_release_after_gpu just like textures/views (pass 0 releases obj before pass 1 frees heap/own_mem). */
         if (r->buffer && !r->buf_slab) mad_release_after_gpu(r->owner, r->buffer);
         if (r->texture && !r->borrowed) mad_release_after_gpu(r->owner, r->texture);
+        /* Queue the texture before making its block eligible for heap retirement. */
+        if (r->hp_used && r->owner) mad_hp_release(r->owner, r);
         if (r->bcd_fx_2d) mad_release_after_gpu(r->owner,r->bcd_fx_2d);
         if (r->resolve_tmp) mad_mtl4_defer_free(r->owner, r->resolve_tmp, 1, r->owner ? ((UINT64)__atomic_load_n(&r->owner->gpu_serial, __ATOMIC_ACQUIRE) + 1) : 0);
         if (r->placed_heap) { mad_pl_del(r->placed_heap, r); ID3D12Heap_Release((ID3D12Heap *)r->placed_heap); }   /* ml1145 */
@@ -20526,10 +20651,10 @@ static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap
         }
         if (!r->texture && !(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
             && ti.sample_count <= 1) {   /* ml1072 */
-            UINT64 hsz = 0, hal = 0, hoff = 0; int hidx;
+            UINT64 hsz = 0, hal = 0, hoff = 0; int hidx; obj_handle_t heap_handle;
             MTLDevice_heapTextureSizeAndAlign(d->mtl_device, &ti, &hsz, &hal);
-            if (hsz && hsz <= MAD_HP_MAX_TEX && (hidx = mad_hp_alloc(d, hsz, hal, &hoff)) >= 0) {
-                r->texture = MTLHeap_newTextureAtOffset(d->theaps[hidx].heap, &ti, hoff);
+            if (hsz && hsz <= MAD_HP_MAX_TEX && (hidx = mad_hp_alloc(d, hsz, hal, &hoff, &heap_handle)) >= 0) {
+                r->texture = MTLHeap_newTextureAtOffset(heap_handle, &ti, hoff);
                 if (r->texture) { r->hp_used = 1; r->hp_heap = (unsigned)hidx; r->hp_off = hoff; r->hp_size = hsz; InterlockedIncrement(&d->hp_textures); }
                 else { r->hp_used = 1; r->hp_heap = (unsigned)hidx; r->hp_off = hoff; r->hp_size = hsz; mad_hp_release(d, r); r->hp_used = 0; InterlockedIncrement(&d->hp_fallbacks); }
             }
@@ -21194,7 +21319,13 @@ static HRESULT device_CreateRootSignature_impl(ID3D12Device *This, UINT node,
         }
     }
 
-    struct mad_rootsig *r = calloc(1, sizeof *r + (size_t)total_ranges * sizeof *r->ranges);
+    size_t bytes = sizeof(struct mad_rootsig) + (size_t)total_ranges * sizeof(struct madeira_ir_root_range);
+    int want_index = total_ranges >= 4 && mad_air_index_on();
+    struct mad_rootsig *r = calloc(1, bytes + (want_index ? sizeof(struct mad_air_index) : 0));
+    if (!r && want_index) {
+        want_index = 0;
+        r = calloc(1, bytes);
+    }
     if (!r) return E_OUTOFMEMORY;
     r->vtbl = &g_rootsig_vtbl; r->refs = 1; r->iid = &IID_ID3D12RootSignature; r->name = "RootSignature";
     r->ranges = total_ranges ? (struct madeira_ir_root_range *)((char *)r + sizeof *r) : NULL;
@@ -21350,6 +21481,16 @@ static HRESULT device_CreateRootSignature_impl(ID3D12Device *This, UINT node,
     d3d12_log("[madeira-d3d12] root signature parsed from the application blob: "
               "version 1.%u, %u parameter(s), %u descriptor range(s), %u static sampler(s)\n",
               version == 2 ? 1u : 0u, r->nparams, r->nranges, r->nsamplers); }
+    if (want_index) {
+        struct mad_air_index *index = (struct mad_air_index *)((char *)r + bytes);
+        mad_air_index_build(r, index);
+        r->air_index = index;
+        static int announced;
+        if (!__atomic_load_n(&announced, __ATOMIC_RELAXED) &&
+            !__atomic_exchange_n(&announced, 1, __ATOMIC_RELAXED))
+            d3d12_log("[madeira-d3d12] d3d12-air-index: first immutable binding index (%u bytes)\n",
+                      (unsigned)sizeof *index);
+    }
     HRESULT hr = rootsig_QI((ID3D12RootSignature *)r, riid, out);
     rootsig_Release((ID3D12RootSignature *)r);
     return hr;

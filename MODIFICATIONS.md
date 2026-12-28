@@ -9,6 +9,24 @@ Wine, FEX-Emu, and DXMT are maintained in `GeekerwanLab/wine`, `GeekerwanLab/fex
 > Includes work from BCD by thebcd69 (`https://github.com/thebcd69/bcd-games`) and Madeira
 > by Will Faust (`https://github.com/willfaust/Madeira`).
 
+## 2026-12-28 · Steam RDR2 sessions (GLaDiOS #127)
+
+- In the Wine loader and virtual memory manager, route only the three selected
+  translator modules, skip unsafe swap reuse, sample decommits and allow an
+  opt-in split-pool budget. These Wine changes remain LGPL-2.1-or-later.
+- The bridge, Winios and frame ring select and clear the game-specific
+  translator and pressure state, preserve raw present counts and support
+  opt-in visible samples and minimize recovery. The D3D12 PE tracks deferred
+  texture heap returns, permits bounded growth and optional argument indexing,
+  and expands replay timings.
+- SteamOwnedLibrary, the AutoTune rules, their generator and generated Swift
+  distinguish an idle cloud comparison interrupted by launch from a save
+  transfer, and local DNS refusal from upload delay. No cloud choice changes.
+- The host tests cover launch, teardown, pool and swap behavior, graphics and
+  Steam diagnostics. Existing headers and BCD Material terms remain in force.
+  New original host code is GPL-3.0-or-later with the Madeira Converter
+  Exception (LICENSE-EXCEPTION.md).
+
 ## 2026-12-27 · JIT image recycling
 
 - The iOS Wine image recycler can use its existing spare free-list slots on

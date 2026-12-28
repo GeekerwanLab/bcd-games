@@ -22901,6 +22901,14 @@ enum AutoTuneBuiltInRules {
   "id": "steam-crash-upload-blocked-slow-start",
   "lines": [],
   "noFix": true,
+  "none": [
+   {
+    "has": [
+     "[dns] madeira-bcd refused",
+     "\"crash.steampowered.com\""
+    ]
+   }
+  ],
   "priority": 6,
   "reason": "Steam's crash-report server (crash.steampowered.com) could not be reached on this network, and the start waited about two and a half minutes for it twice. The game itself is fine. From build 674 GLaDiOS skips that wait by itself; on builds 652 to 673 the line env.MADEIRA_DNS_REFUSE_CRASH = 1 in this game's own settings does.",
   "session": "dock"

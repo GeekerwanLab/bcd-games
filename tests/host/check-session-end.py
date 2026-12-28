@@ -417,6 +417,8 @@ int g_wineserver_desktop_shutdown;   /* the desktop Stop flag (WineServerBridge.
 void wineserver_stop(void) { g_stops++; }
 static int g_japanese_ends;   /* round 660 (U2): the session end puts back LC_ALL and LANG as before the Japanese locale (BCDJapanese.c) */
 void bcd_japanese_session_end(void) { g_japanese_ends++; }
+static int translator_resets;
+static void deck_rdr2_translator_reset(void) { translator_resets++; }
 void wine_session_note_launch_exit(int status);
 int wine_launched_exit_stuck(int32_t *code, double *seconds);
 void wine_session_abandon(void);
@@ -443,7 +445,7 @@ static void end_off_boot(int status)
 static void new_session(void)   /* wine_process_start's resets */
 {
     g_wine_main_returned = 0; g_launch_exit_claim = 0; g_launch_exit_seen = 0; g_launch_exit_boot = 0;
-    g_launch_exit_code = 0; g_launch_exit_ns = 0; g_session_end_claim = 0; g_wine_running = 1; g_stops = 0;
+    g_launch_exit_code = 0; g_launch_exit_ns = 0; g_session_end_claim = 0; g_wine_running = 1; g_stops = 0; translator_resets = 0;
 }
 int main(void)
 {
@@ -496,6 +498,7 @@ int main(void)
     wine_session_abandon();
     wine_session_end();
     expect(g_stops == 1, "the end work does not run twice (a boot thread that returns late)");
+    expect(translator_resets == 1, "the translator selection is cleared once per session");
 
     /* 555GW4: a native reader can ask for the app name while a guest comes and goes. */
     {

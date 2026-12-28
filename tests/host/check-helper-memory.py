@@ -122,6 +122,16 @@ size_t ios_jit_pool_size_global = 0x20000000;
 uintptr_t ios_jit_low_rx_global, ios_jit_low_rw_global;
 size_t ios_jit_low_size_global;
 static size_t jit_pool_offset, ios_jit_tail_reserved;
+/* The HUD in the core now accounts for two JIT holes and an optional image slot.
+ * The test layout has no gaps. Keep the production cursor calculations. */
+static size_t ios_jit_hole_off, ios_jit_hole_end, ios_jit_hole_off_eff, ios_jit_hole_end_eff;
+static size_t ios_jit_hole2_off, ios_jit_hole2_end, ios_pool_big_size;
+static int ios_pool_big_taken;
+static size_t ios_pool_hole_between( size_t total, size_t head, size_t tail, size_t hole_off, size_t hole_end )
+''' + body_of(virt, 'static size_t ios_pool_hole_between(') + r'''
+static size_t ios_pool_holes_between( size_t total, size_t head, size_t tail, size_t h1_off, size_t h1_end,
+                                      size_t h2_off, size_t h2_end )
+''' + body_of(virt, 'static size_t ios_pool_holes_between(') + r'''
 static int ios_jit_low_overlaps( uintptr_t a, size_t size )
 ''' + body_of(virt, 'static int ios_jit_low_overlaps(') + r'''
 static int get_unix_prot( unsigned char v )
@@ -788,17 +798,32 @@ check('#define MP_MEMORYPRESSURE_PROC_LIMIT_WARN     0x10' in pool_m and '#defin
       "MemoryPool.m names libdispatch's process-limit bits")
 check('system | MP_MEMORYPRESSURE_PROC_LIMIT_WARN | MP_MEMORYPRESSURE_PROC_LIMIT_CRITICAL' in src,
       "the pressure source asks for BCD's own limit events apart from the system's levels")
-old_src = src[src.index('if (!MadeiraMemoryPoolMore) {'):]
-old_src = old_src[:old_src.index('return;')]
+old_src = body_of(src, 'if (!MadeiraMemoryPoolMore) {')
 check('dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, system, queue);' in old_src
-      and 'madeira_pool_set_pressure(level & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : level & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0);' in old_src
+      and 'int lvl = level & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : level & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0;' in old_src
+      and 'madeira_pool_set_pressure(lvl);' in old_src and 'MPBroadcastAndRelieve(lvl);' in old_src
+      and old_src[:-1].rstrip().endswith('return;')
       and src.index('if (!MadeiraMemoryPoolMore) {') < src.index('system | MP_MEMORYPRESSURE_PROC_LIMIT_WARN'),
-      'without MADEIRA_POOL_MORE the pressure source is build 624\'s (the system\'s levels; any of them reaches the guard)')
+      'without MADEIRA_POOL_MORE only system levels reach both the guard and the pressure observer')
 check('int MadeiraMemoryPoolMore;' in pool_m, 'MemoryPool.m holds the switch the app sets')
-limit = src[src.index('if (level & (MP_MEMORYPRESSURE_PROC_LIMIT_WARN'):]
-limit = limit[:limit.index('return;')]
-check('madeira_pool_set_pressure' not in limit, "BCD's own limit events never reach the guard")
-check('!split && system_level == 2 ? 1 : system_level' in src, 'without the split a CRITICAL reaches the guard as a warning')
+system = body_of(src, 'if (sys_bits) {')
+limit = body_of(src, 'if (proc_bits) {')
+check('unsigned long sys_bits = level & system;' in src
+      and 'unsigned long proc_bits = level & (MP_MEMORYPRESSURE_PROC_LIMIT_WARN | MP_MEMORYPRESSURE_PROC_LIMIT_CRITICAL);' in src
+      and 'madeira_pool_set_pressure' not in limit and src.count('madeira_pool_set_pressure(') == 2,
+      "the process's limit alone never latches the pool guard")
+check('split = source != nil;' in src and 'if (!source) source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, system, queue);' in src
+      and '(sys_bits & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2' in system
+      and '(sys_bits & DISPATCH_MEMORYPRESSURE_WARN) ? 1 : 0' in system
+      and 'madeira_pool_set_pressure(!split && system_level == 2 ? 1 : system_level);' in system,
+      'an unsplit CRITICAL reaches the guard as a warning, a split system CRITICAL closes it')
+check(src[src.index('if (sys_bits) {'):src.index('if (proc_bits) {')].strip() == 'if (sys_bits) ' + system
+      and 'BOOL is_crit = (proc_bits & MP_MEMORYPRESSURE_PROC_LIMIT_CRITICAL) != 0;' in limit
+      and 'broadcast_lvl = system_level;' in system and 'has_broadcast = YES;' in system
+      and 'int proc_lvl = is_crit ? 3 : 1;' in limit and 'if (!has_broadcast || proc_lvl > broadcast_lvl)' in limit
+      and 'broadcast_lvl = proc_lvl;' in limit and 'has_broadcast = YES;' in limit
+      and re.search(r'if \(has_broadcast\)\s+MPBroadcastAndRelieve\(broadcast_lvl\);', src),
+      'a combined event keeps system pressure on the guard and broadcasts the stronger level')
 bridge = (root / 'app/Madeira/WineProcessBridge.m').read_text()
 check(re.search(r'if \(poolMore && capMB < 64 && poolMB >= 512\) \{\s*capMB = 64;', bridge) is not None,
       'mempool-mb arms the tier without swap-mb, with MADEIRA_POOL_MORE only')

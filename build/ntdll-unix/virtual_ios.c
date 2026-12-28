@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Protect pool headroom and swap returns. LGPL-2.1-or-later. */
 /* Modified by BCD on 2026-12-16 for the optional interior VA scan. */
 /* Portions copyright 2026 Vugar: code taken from https://github.com/willfaust/Madeira (pull request #622, commit 3adceb56: the free-area scan
  * floor, ios_va_map_floor, and the lines of it that the ceiling, ios_va_map_ceiling, repeats) under LGPL-2.1-or-later and modified for BCD in
@@ -443,6 +444,23 @@ static size_t ios_pool_holes_between( size_t total, size_t head, size_t tail, si
 {
     return ios_pool_hole_between( total, head, tail, h1_off, h1_end ) +
            ios_pool_hole_between( total, head, tail, h2_off, h2_end );
+}
+
+/* A fresh tail allocation may jump a hole. The skipped span goes to
+ * retired code buffers and cannot be assumed available to the next image.
+ * Keep the existing minimum and leave collision fallback to the allocator. */
+static int ios_pool_split_over_budget( size_t total, size_t head, size_t tail, size_t start, size_t bytes,
+                                        size_t h1_off, size_t h1_end, size_t h2_off, size_t h2_end,
+                                        size_t reserve, const char *enabled )
+{
+    size_t after, available, holes;
+    if (!enabled || strcmp( enabled, "1" ) || bytes <= (16u << 20) || start <= tail ||
+        start > total || bytes > total - start) return 0;
+    after = start + bytes;
+    if (after > (total / 4) * 3 || head > total - after) return 0;
+    available = total - after - head;
+    holes = ios_pool_holes_between( total, head, after, h1_off, h1_end, h2_off, h2_end );
+    return holes > available || reserve > available - holes;
 }
 
 /* The pool memory in [lo, hi) outside both holes, in at most three pieces
@@ -27738,6 +27756,10 @@ static void ios_swap_give( uint64_t off, size_t len )
     {
         static int said;
         if (said++ < 8) dprintf( 2, "[swap] ml1077 F_PUNCHHOLE off=%llu len=%zu failed errno=%d\n", (unsigned long long)off, len, errno );
+        /* A new commitment expects zeroes. The storage is still in the
+         * file and counted by the disk cap. Skip this interval until close. */
+        ios_swap_free_drop++;
+        return;
     }
     ios_swap_free_add( off, len );
 }
@@ -29164,6 +29186,8 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
     char *host_end, *host_start = (char *)ROUND_SIZE( 0, base, host_page_mask );
     /* ml293 probe state: which branch honoured the zero contract, and where to read back. */
     const char *dc_branch = "none";
+    enum { DC_OTHER, DC_REMAP_OK, DC_REMAP_FAILED } dc_remap = DC_OTHER;
+    int dc_remap_errno = 0;
     const void *dc_verify = NULL;
     size_t      dc_vsize  = 0;
     /* ml610 [dc-census] sample state. */
@@ -29272,13 +29296,16 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
                 dc_branch = "swap-hole";   /* no read-back: no file-page touches under the lock (ml1081) */
             else
             {
+                void *mapped;
                 ios_swap_release_range( host_start, host_end - host_start, 0 );   /* ml1077 */
-                anon_mmap_fixed( host_start, host_end - host_start, PROT_READ | PROT_WRITE, 0 );
+                mapped = anon_mmap_fixed( host_start, host_end - host_start, PROT_READ | PROT_WRITE, 0 );
                 dc_branch = "mmap-over";
-                if (!ios_lean_diag_virtual()) {
+                if (mapped == host_start && !ios_lean_diag_virtual()) {
                     dc_verify = host_start;
                     dc_vsize  = host_end - host_start;
                 } else {
+                    dc_remap = mapped == host_start ? DC_REMAP_OK : DC_REMAP_FAILED;
+                    if (mapped == MAP_FAILED) dc_remap_errno = errno;
                     dc_verify = NULL; /* Wave 8: avoid faulting released zero pages just to verify them */
                     dc_vsize  = 0;
                 }
@@ -29353,6 +29380,20 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
                                  dc_lo, dc_hi, dcbad_lo, dcbad_hi,
                                  b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7] );
                     }
+                }
+                else if (dc_remap == DC_REMAP_OK)
+                {
+                    /* Lean mode skipped the probe. Sample successes like swap-hole. */
+                    if (dc_n <= 8 || (dc_n % 4096) == 0)
+                        dprintf( 2, "[decommit-zero] #%lu base=%p size=0x%lx branch=mmap-over "
+                                 "(anonymous remap succeeded, not read back)\n", dc_n, base, (unsigned long)size );
+                }
+                else if (dc_remap == DC_REMAP_FAILED)
+                {
+                    /* Never probe an unconfirmed mapping, even with full diagnostics. */
+                    dprintf( 2, "[decommit-zero] #%lu base=%p size=0x%lx branch=mmap-over "
+                             "(anonymous remap FAILED errno=%d, not read back)\n",
+                             dc_n, base, (unsigned long)size, dc_remap_errno );
                 }
                 else if (!strcmp( dc_branch, "swap-hole" ))
                 {
@@ -42846,6 +42887,19 @@ retry_code_carve_reuse:
             start = ios_pool_holes_tail_start( ios_jit_pool_size_global, cur, alloc_size,
                                                    ios_jit_hole_off_eff, ios_jit_hole_end_eff,
                                                    ios_jit_hole2_off, ios_jit_hole2_end );
+                /* Recompute on a lost reservation race. The ordinary free-list
+                 * and low-pool paths have already had a chance to satisfy it. */
+                if (start > cur && alloc_size > (16u << 20) &&
+                    ios_pool_split_over_budget( ios_jit_pool_size_global, jit_pool_offset, cur, start, alloc_size,
+                                                ios_jit_hole_off_eff, ios_jit_hole_end_eff,
+                                                ios_jit_hole2_off, ios_jit_hole2_end, ios_pool_head_reserve,
+                                                getenv( "MADEIRA_POOL_SPLIT_BUDGET" ) ))
+                {
+                    dprintf( 2, "[pool-head] split budget: retry smaller code buffer (request=%lu KiB, "
+                             "jump=%lu KiB, target=%lu MiB)\n", (unsigned long)(alloc_size >> 10),
+                             (unsigned long)((start - cur) >> 10), (unsigned long)(ios_pool_head_reserve >> 20) );
+                    return STATUS_NO_MEMORY;
+                }
             } while (!__sync_bool_compare_and_swap( &ios_jit_tail_reserved, cur, start + alloc_size ));
             reserve_offset = start;
             tail_added = start + alloc_size - cur;

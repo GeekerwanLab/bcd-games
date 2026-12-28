@@ -900,6 +900,12 @@ final class SteamOwnedLibrary: ObservableObject {
         let checkID = UUID()
         let revision = cloudAccessRevision
         var state = cloud[appID] ?? SteamCloudState()
+        // Modified 2026-12-28 for GLaDiOS. Distinguish an idle comparison superseded by Play from paused save work.
+        // A read-only comparison can still be pending when Play closes the Steam connection.
+        // Keep the original warning for preflight checks and any unresolved save work.
+        let idleComparison = !inSession && cloudWaitingFor != appID && state.checkID == nil
+            && (state.phase == .checking || state.phase == .ready) && state.problem == nil
+            && state.conflicts.isEmpty && state.pendingUp.isEmpty && state.pendingDown.isEmpty
         state.phase = .checking
         state.checkID = checkID
         cloud[appID] = state
@@ -910,7 +916,13 @@ final class SteamOwnedLibrary: ObservableObject {
         defer {
             if cloud[appID]?.checkID == checkID {
                 cloud.removeValue(forKey: appID)
-                SteamLog.event("[steam-cloud] app=\(appID) stale comparison discarded")
+                // Only one access transition, from outside a session to blocked by its start.
+                if idleComparison && cloudBlocked && cloudAccessRevision == revision &+ 1
+                    && cloudWaitingFor != appID && signedIn && Self.cloudEnabled {
+                    SteamLog.event("[steam-cloud] app=\(appID) comparison superseded by game start")
+                } else {
+                    SteamLog.event("[steam-cloud] app=\(appID) stale comparison discarded")
+                }
             }
         }
         do {

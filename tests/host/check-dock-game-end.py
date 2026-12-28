@@ -783,6 +783,8 @@ _Thread_local volatile int wine_ios_exit_code = 0;
 void wineserver_stop(void) { g_stops++; }
 static int g_japanese_ends;   /* round 660 (U2): the session end puts back LC_ALL and LANG as before the Japanese locale (BCDJapanese.c) */
 void bcd_japanese_session_end(void) { g_japanese_ends++; }
+static int translator_resets;
+static void deck_rdr2_translator_reset(void) { translator_resets++; }
 void wine_session_note_launch_exit(int status);
 int wine_launched_exit_stuck(int32_t *code, double *seconds);
 void wine_session_abandon(void);
@@ -794,7 +796,7 @@ static void expect(int cond, const char *what) { printf("%s: %s\n", cond ? "PASS
 static void new_session(void)
 {
     g_wine_main_returned = 0; g_launch_exit_claim = 0; g_launch_exit_seen = 0; g_launch_exit_boot = 0;
-    g_launch_exit_code = 0; g_launch_exit_ns = 0; g_session_end_claim = 0; g_wine_running = 1; g_stops = 0;
+    g_launch_exit_code = 0; g_launch_exit_ns = 0; g_session_end_claim = 0; g_wine_running = 1; g_stops = 0; translator_resets = 0;
     wine_exit_status_reset();
 }
 int main(void)
@@ -821,6 +823,7 @@ int main(void)
     expect(!wine_launched_exit_stuck(&code, &seconds), "not 'stuck' afterwards");
     wine_session_end();
     expect(g_stops == 1, "a boot thread that returns late does not run the end work again");
+    expect(translator_resets == 1, "the translator selection is cleared once per session");
 
     /* an exit status that was already recorded is not replaced */
     new_session();
@@ -862,7 +865,10 @@ if SWIFTC and fixture_dl.exists():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         exe = tmp / 'replay'
-        b = subprocess.run([SWIFTC, '-O', '-parse-as-library', '-swift-version', '5', '-o', str(exe), str(app / 'AutoTuneCore.swift'),
+        core = root / 'app/GLaDiOS/Core'
+        extra = [core / 'DeckLanguage.swift'] if (core / 'DeckLanguage.swift').is_file() else []
+        b = subprocess.run([SWIFTC, '-O', '-parse-as-library', '-swift-version', '5', '-o', str(exe),
+                            *extra, core / 'DeckProductText.swift', str(app / 'AutoTuneCore.swift'),
                             str(app / 'AutoTuneRules.generated.swift'), str(root / 'tests/host/autotune_replay.swift')], capture_output=True, text=True)
         if b.returncode:
             sys.stdout.write(b.stderr[-3000:])
@@ -939,7 +945,8 @@ require(not re.findall(r'"[^"\n]*\.exe"', code) and not re.findall(r'"[^"\n]*\.e
 
 poll = block(library, 'private func poll()')
 require(poll.count('watchDockGameEnd()') == 1 and poll.index('watchProgramEnd()') < poll.index('watchDockGameEnd()')
-        < poll.index('} else if sawProcess && wineserver_is_running() == 0 { finish() }'),
+        < poll.index('} else if wineserver_is_running() == 0 {')
+        < poll.index('if sawProcess { finish() }'),
         'poll: the Dock watch runs only while the engine says Windows runs, after the 578 watch; the end is still finish()')
 watch = block(library, 'private func watchDockGameEnd()')
 require('guard !endedByDockGame, DockStartScreen.shared.active, MadeiraConfig.flag("MADEIRA_DOCK_GAME_END") else { return }' in watch,
