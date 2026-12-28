@@ -9,6 +9,14 @@ Wine, FEX-Emu, and DXMT are maintained in `GeekerwanLab/wine`, `GeekerwanLab/fex
 > Includes work from BCD by thebcd69 (`https://github.com/thebcd69/bcd-games`) and Madeira
 > by Will Faust (`https://github.com/willfaust/Madeira`).
 
+## 2026-12-27 · JIT image recycling
+
+- The iOS Wine image recycler can use its existing spare free-list slots on
+  the first unmergeable overflow if image recycling has been explicitly enabled.
+  Changes to `build/ntdll-unix/virtual_ios.c` remain LGPL-2.1-or-later.
+- The host test in `tests/host/check-jit-image-reclaim.py` checks the opt-in,
+  merging, reuse delay, capacity ceiling and invalid overflow candidates.
+
 ## Summary of GeekerwanLab Changes (2026-12-26)
 
 1. **Runtime, Graphics & Commercial-Game Integration**:

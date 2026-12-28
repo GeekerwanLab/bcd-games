@@ -35,6 +35,7 @@ helpers = ''.join(function(sig) for sig in (
     'static int ios_pool_skip_pieces(',
     'static size_t ios_pool_code_cap(',
     'static int ios_pool_low_take(',
+    'static void ios_jit_anon_alias_recompute_bounds(',
     'static int ios_pool_best_fit(',
     'static int ios_pool_keep_big(',
 ))
@@ -81,8 +82,9 @@ static void *ios_jit_rx_base_global = (void *)(uintptr_t)0x148000000ULL;
 static void *ios_jit_rw_base_global = (void *)(uintptr_t)0x7929000000ULL;
 static size_t ios_jit_pool_size_global, ios_jit_low_size_global;
 static uintptr_t ios_wow_base(void) { return 0; }
-static struct { uintptr_t user_va, user_va_end, jit_rw_alias; } ios_jit_anon_aliases[16];
+static struct test_alias { uintptr_t user_va, user_va_end, jit_rw_alias; } ios_jit_anon_aliases[16];
 static int ios_jit_anon_alias_count;
+static uintptr_t ios_jit_anon_alias_min_va = UINTPTR_MAX, ios_jit_anon_alias_max_va;
 static void *ios_jit_current_peb(void) { return (void *)(uintptr_t)1; }
 static void ios_mono_alias_retire(uintptr_t va) { (void)va; }
 static int ios_pool_range_execable(size_t off, size_t size, unsigned *cur, unsigned *max)
@@ -262,7 +264,17 @@ int main(void)
     size_t after = ios_pool_alloc_range_ex(4 * MB, total, (size_t)-1, 0);
     CHECK(after == native_hi && ios_pool_free_count == 1);
     CHECK(ios_pool_freelist[0].off == 319 * MB && ios_pool_freelist[0].size == MB);
+    /* Reusing the free range must retire only the alias backed by that range. */
+    uintptr_t rw = (uintptr_t)ios_jit_rw_base_global;
+    ios_jit_anon_aliases[0] = (struct test_alias){0x10000, 0x14000, rw + 319 * MB};
+    ios_jit_anon_aliases[1] = (struct test_alias){0x20000, 0x24000, rw + 319 * MB - 0x4000};
+    ios_jit_anon_alias_count = 2;
+    ios_jit_anon_alias_recompute_bounds();
+    CHECK(ios_jit_anon_alias_min_va == 0x10000 && ios_jit_anon_alias_max_va == 0x24000);
     CHECK(ios_pool_alloc_range_ex(MB, total, (size_t)-1, 0) == 319 * MB);
+    CHECK(!ios_jit_anon_aliases[0].user_va && !ios_jit_anon_aliases[0].user_va_end);
+    CHECK(ios_jit_anon_aliases[1].user_va == 0x20000 && ios_jit_anon_aliases[1].user_va_end == 0x24000);
+    CHECK(ios_jit_anon_alias_min_va == 0x20000 && ios_jit_anon_alias_max_va == 0x24000);
     CHECK(!ios_pool_free_count && !ios_pool_big_taken);
     CHECK(ios_pool_alloc_range_ex(MB, total, (size_t)-1, 0) == native_hi + 4 * MB);
     puts("PASS: jumping a lower slot returns only the preceding unused bytes to the freelist");

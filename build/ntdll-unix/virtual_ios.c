@@ -628,10 +628,9 @@ struct ios_pool_alloc
 static struct ios_pool_alloc ios_pool_ledger[IOS_POOL_LEDGER_MAX];
 static int ios_pool_ledger_count;
 
-/* madeira-bcd (round 624, agent R S19): the table has room for 1024 ranges; a session uses 256 of them, as before, until an image
- * copy fails with MADEIRA_POOL_RECYCLE_IMAGES=1 (ios_pool_recycle_code_range raises ios_pool_free_cap): from then on a freed range
- * that found the list full is kept instead of leaked ("freelist FULL", 54 archive logs; WWNMC7's region C transfer was refused only
- * because the list was full). A session without that failure never reads past slot 255. */
+/* madeira-bcd (round 624, agent R S19): the table has room for 1024 ranges. With
+ * MADEIRA_POOL_RECYCLE_IMAGES=1, use the extra entries on an image allocation failure
+ * or when a retiring process first runs out of free-list slots after merging. */
 #define IOS_POOL_FREE_SLOTS 1024
 #define IOS_POOL_FREE_DEFAULT 256
 static int ios_pool_free_cap = IOS_POOL_FREE_DEFAULT;
@@ -15163,10 +15162,39 @@ static void ios_fexreap_note_dead( void *peb )
     pthread_mutex_unlock( &ios_fexreap_lock );
 }
 
+/* The caller holds ios_pool_lock. A full list used to discard ranges until
+ * the first failed image allocation, too late to recover retired DLLs.
+ * Retry only the first unmergeable overflow in an opted-in session. */
+static int ios_pool_retry_full_reclaim( size_t off, size_t size )
+{
+    const char *env;
+    int i;
+
+    if (ios_pool_free_cap != IOS_POOL_FREE_DEFAULT || ios_pool_free_count != IOS_POOL_FREE_DEFAULT) return 0;
+    env = getenv( "MADEIRA_POOL_RECYCLE_IMAGES" );
+    if (!env || strcmp( env, "1" )) return 0;
+
+    /* Check only this one retry, before publishing any extra slots. */
+    if (!size || ((off | size) & 0x3fff) || off > SIZE_MAX - size) return 0;
+    for (i = 0; i < ios_pool_free_count; i++)
+    {
+        const struct ios_pool_free *entry = &ios_pool_freelist[i];
+        if (entry->off > SIZE_MAX - entry->size ||
+            (off < entry->off + entry->size && entry->off < off + size)) return 0;
+    }
+    ios_pool_free_cap = IOS_POOL_FREE_SLOTS;
+    dprintf( 2, "[pool-recycle] image reclaim expanded the free list from %d to %d slots\n",
+             IOS_POOL_FREE_DEFAULT, IOS_POOL_FREE_SLOTS );
+    return ios_pool_free_put( ios_pool_freelist, &ios_pool_free_count, IOS_POOL_FREE_MAX,
+                              off, size, time( NULL ), ios_pool_range_clean );
+}
+
 void ios_jit_reclaim_process( void *peb )
 {
     size_t total = 0;
     int ranges = 0, maps_killed = 0, aliases_killed = 0;
+    size_t bump_at_reclaim;
+    int free_at_reclaim;
     int i, j;
     char *rx_base = (char *)ios_jit_rx_base_global;
 
@@ -15346,6 +15374,8 @@ void ios_jit_reclaim_process( void *peb )
                 if (ios_pool_free_put( ios_pool_freelist, &ios_pool_free_count, IOS_POOL_FREE_MAX,
                                        r_off[r], r_size[r], time( NULL ), ios_pool_range_clean ))
                     put = 1;
+                else if (ios_pool_retry_full_reclaim( r_off[r], r_size[r] ))
+                    put = 1;
                 else dprintf(2, "[jit-pool] freelist FULL — leaking range off=0x%lx size=0x%lx\n",
                              (unsigned long)r_off[r], (unsigned long)r_size[r]);
             if (put) { total += size; ranges++; }
@@ -15355,6 +15385,9 @@ void ios_jit_reclaim_process( void *peb )
         ios_pool_ledger[i] = ios_pool_ledger[--ios_pool_ledger_count];
     }
 
+    /* Log a consistent snapshot without holding the pool lock during I/O. */
+    bump_at_reclaim = jit_pool_offset;
+    free_at_reclaim = ios_pool_free_count;
     pthread_mutex_unlock( &ios_pool_lock );
 
     /* madeira-bcd: and its FEX code buffers (after the pool lock: the carve
@@ -15366,7 +15399,7 @@ void ios_jit_reclaim_process( void *peb )
                 "%d mappings tombstoned, %d anon aliases cleared; bump=0x%lx freelist=%d\n",
                 peb, ranges, (unsigned long)total, IOS_POOL_REUSE_GRACE_SEC,
                 maps_killed, aliases_killed,
-                (unsigned long)jit_pool_offset, ios_pool_free_count);
+                (unsigned long)bump_at_reclaim, free_at_reclaim);
 
     /* ml983: only now is the fixed-base window occupant safe to retire. This is
      * deliberately AFTER the ledger walk, not before it: the flag is what lets
