@@ -4,6 +4,7 @@
 // Portions copyright 2026 Russell Barton: code taken from https://github.com/thebcd69/bcd-games (pull request #46 by rbarton124)
 // under GPL-3.0-or-later with the Madeira Converter Exception and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+// Modified 2026-12-28 for GLaDiOS. Discard late Steam hints after another library notice.
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
@@ -844,7 +845,11 @@ final class LibraryModel: ObservableObject {
     @Published var displayMode = DisplayMode.fit {
         didSet { if displayMode != oldValue { MetalBackedView.refreshDisplayMode(reason: "mode-toggle") } }
     }
-    @Published var error: String?
+    @Published var error: String? {
+        didSet { if error != nil { noticeRevision &+= 1 } }
+    }
+    // An intervening alert can be dismissed before the log read finishes, leaving error nil again.
+    private var noticeRevision: UInt = 0
     @Published var sessionMessage = ""
     @Published var desktopHome = false
     @Published var desktopCloseError: String?
@@ -1400,7 +1405,9 @@ final class LibraryModel: ObservableObject {
     /// a restart instead. MADEIRA_ONE_SESSION_PER_RUN=0 lets the launch go ahead.
     static var sessionsThisRun = 0
     static let restartMessage = "GLaDiOS can start one game each time it opens. To play another, swipe GLaDiOS away in the app switcher and open it again."
-    @Published var restartNotice: String?
+    @Published var restartNotice: String? {
+        didSet { if restartNotice != nil { noticeRevision &+= 1 } }
+    }
     /// CS_DEBUGGED is set but no debugger is attached (JIT was enabled outside
     /// Madeira): the text of the alert that offers Madeira's own Enable JIT.
     @Published var jitNotice: String?
@@ -2095,11 +2102,15 @@ final class LibraryModel: ObservableObject {
     /// madeira-bcd (round 579): reads the log on a utility queue and, if the game said Steam was missing, shows the hint in
     /// place of the generic report (or alone), unless something else has taken the alert meanwhile.
     private func sayNoSteam(replacing report: String?, local: Bool = false) {
+        guard error == report, restartNotice == nil else { return }
+        let revision = noticeRevision
+        let session = Self.sessionsThisRun
         let log = LogStore.shared.logFileURL
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             guard SteamStartHint.logSaysNoSteam(log, local: local) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.error == report else { return }
+                guard self.noticeRevision == revision, Self.sessionsThisRun == session else { return }
                 if local {
                     // madeira-bcd (round 624, Mafia: Definitive Edition 49T3ST): a program added by hand, not a Steam start.
                     LogStore.shared.log("[steam-start] a program added by hand said it found no Steam and closed")
