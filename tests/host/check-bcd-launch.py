@@ -3,6 +3,7 @@
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Modified 2026-12-27 for GLaDiOS: follow the shared Steam enqueue path for Windows resumes.
+# Modified 2026-12-28 for GLaDiOS. Exercise current Play dispatch and JIT continuation paths.
 """Every way BCD's interface starts or downloads a game goes the classic library's way
 (app/Madeira/BCDLiveStore.swift; docs/BCD-UI-ARCHITECTURE.md). The owner, 2026-10-18: a game
 chosen on the home screen or in the library must start as before, whatever it is: a Steam game
@@ -10,20 +11,11 @@ through BCD Dock or started directly, a program added from Files, the Windows de
 downloads keep running in the background on iOS 26 as they do from the classic library.
 
 Source checks, each pinned to the classic library's own code:
-  - Play, every kind: BCD's only way into the engine is the Play ContentView hands both
-    interfaces (launchLibraryEntry), with the entry the classic library passes: the stored entry
-    (a program added from Files, the Windows desktop or its first-start stand-in), or for a Steam
-    game LibraryModel.steamEntry, after the check the classic Game details page asked (SteamPlayCheck.blocker, moved
-    unchanged from LibraryDetail.steamBlocker when that page was deleted; an update still
-    downloading, then BCD Dock's or "The game"'s rules);
-  - launchLibraryEntry, once, for both: the device gate, the recommended settings, BCD Dock or
-    "The game", Steam Cloud, one session, JIT (Play turns it on and starts the game once it is),
-    the profile's checks, the session; BCD Dock: JIT, Steam Cloud, the one-time installs, the
-    session. BCD's interface runs with the library engine on (the JIT prompt is the library's);
-  - GOG: its hook (BCDLiveStoreGOG.gogPlayEntry) hands the installed game's library entry, made
-    from its program, arguments and working folder as a game added from Files, to the same Play;
-    its download queue holds while a game runs. Epic (milestone 0): its hook (BCDLiveStoreEpic) lists the account's
-    games as not installed; nothing starts them and Install only says that installing comes later;
+  - Play: the connected launchLibraryEntry gets the local entry, a store's entry or a Steam
+    profile. Mac installs go to DeckMacPorts. Windows games pass the Steam blocker where
+    applicable, and the one-time graphics tip.
+  - ContentView: Windows preflight before JIT, then the prepared local or Dock session.
+    Keep the saved profile separate from session-only changes.
   - downloads: Install, Update, Resume and Check files call SteamOwnedLibrary.install (repair) at
     once, as the classic download sheet and Game details do, so the queue's pump starts iOS 26's
     continued-processing task (SteamDownloadBackground) while BCD is in front; Pause and Stop are
@@ -33,6 +25,8 @@ Source checks, each pinned to the classic library's own code:
 Behaviour (swiftc on the host; --require-swift makes its absence a failure):
   - SteamPlayCheck.blocker compiled from SteamGames.swift with the production SteamGamesRules
     and SteamDirectStart blockers: every state of a Steam game, BCD Dock and "The game";
+  - BCDLiveStore's dispatch and graphics tip, and ContentView's JIT gate and completion,
+    with host substitutes at the store, platform and engine boundaries;
   - BCDLiveID compiled from BCDLiveStore.swift: Steam and library ids round-trip; Epic, GOG (handled
     by GOG's hook first) and malformed ids are none of them.
 
@@ -89,18 +83,20 @@ def code(text):
 
 def ordered(text, *parts):
     """Each part found in `text` after the one before it."""
-    at = -1
+    # A call in a continuation cannot also satisfy the immediate, ready path.
+    at = 0
     for part in parts:
-        found = text.find(part, at + 1)
+        found = text.find(part, at)
         if found < 0:
             return False
-        at = found
+        at = found + len(part)
     return True
 
 
 HEADER = ("// SPDX-License-Identifier: GPL-3.0-only\n"
           "// Copyright 2026 thebcd69 (BCD)\n"
           "// BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.\n")
+mac = (R / "app/GLaDiOS/App/Integration/DeckMacPort.swift").read_text()
 store = (APP / "BCDLiveStore.swift").read_text()
 front = (APP / "BCDLiveFrontEnd.swift").read_text()
 content = (APP / "ContentView.swift").read_text()
@@ -122,23 +118,34 @@ check(content.count("play: launchLibraryEntry, enableJIT: enableJIT,") == 1
 check("if library.current != nil && !library.desktopHome {\n                sessionBody" in content and "FrontendChoice" not in content + lib
       and "LibraryController.shared.configure(enabled: true, ownsInput: true)" in block(lib, "func refreshFlag()"),
       "BCD's interface runs with the library engine always on: its Play, JIT prompt and alerts are the library's (a session shows unless the Windows desktop runs behind BCD Home: desktopHome, native Duo interface only)")
+play_game = code(block(store, "func play(_ game: BCDGame)"))
 start = code(block(store, "private func start(_ game: BCDGame)"))
-# Build 622: every start goes through begin(), which shows a heavy game's one-time graphics tip first (BCDGraphicsTip) and
-# otherwise hands the entry to the connected Play; the tip's OK hands it over too.
-begin = code(block(store, "private func begin(_ entry: LibraryEntry, _ launch: (LibraryEntry) -> Void)"))
+# The four store hooks, Files/desktop and Windows Steam all use begin().
+# Mac installs alone skip the Windows blocker and graphics tip, not the connected Play.
+tip = code(block(store, "private func begin(_ entry: LibraryEntry, _ launch: (LibraryEntry) -> Void)"))
 answered = code(block(store, "func graphicsTipAnswered()"))
-check(start.count("begin(entry, launch)") == 7 and "launch(entry)" not in start.replace("begin(entry, launch)", "")
+hooks = ("gog", "epic", "ea", "amazon")
+check(ordered(play_game, "guard !starting, library.current == nil else { return }", "settled {", "self?.start(game)")
       and "guard let launch else { return }" in start
-      and "if let entry = gogPlayEntry(game) { begin(entry, launch); return }" in start
-      and "if let entry = epicPlayEntry(game) { begin(entry, launch); return }" in start
-      and "if let entry = itchPlayEntry(game) { begin(entry, launch); return }" in start
-      and "if let entry = eaPlayEntry(game) { begin(entry, launch); return }" in start
-      # Porthole port, item 13: the experimental Amazon Games store's entry (BCDLiveStoreAmazon's hook, nil for every other game).
-      and "if let entry = amazonPlayEntry(game) { begin(entry, launch); return }" in start
-      and "if BCDGraphicsTip.due(entry) {" in begin and begin.count("launch(entry)") == 1
-      and "launch?(entry)" in answered and "BCDGraphicsTip.markShown(entry)" in answered,
-      "BCDLiveStore.start: the connected Play is its only way to start a game (GOG, Epic, itch.io, EA, Amazon Games, a game from Files or the desktop, Steam), "
-      "after a heavy game's one-time graphics tip")
+      and all(f"if let entry = {name}PlayEntry(game) {{ begin(entry, launch); return }}" in start for name in hooks)
+      and start.count("begin(entry, launch)") == len(hooks) + 2
+      and start.count("launch(entry)") == 1
+      and ordered(tip, "if BCDGraphicsTip.due(entry) {", "graphicsTip = entry", "return", "launch(entry)")
+      and tip.count("launch(entry)") == 1
+      and ordered(answered, "guard let entry = graphicsTip else { return }", "graphicsTip = nil",
+                  "BCDGraphicsTip.markShown(entry)", "launch?(entry)"),
+      "GOG, Epic, EA, Amazon, Files/desktop and Windows Steam use the one-time tip before the connected Play")
+mac_handle = code(block(mac, "static func handle(_ game: DockGame,"))
+mac_start = code(block(mac, "private static func start(_ game: DockGame,"))
+mac_resolve = code(block(mac, "static func resolve(_ game: DockGame)"))
+check(ordered(start, "let entry = library.steamEntry(installed, title: title)",
+              "if DeckMacPorts.installed(installed, owned: SteamOwnedLibrary.shared.game(appID)) {",
+              "launch(entry)", "return", "SteamPlayCheck.blocker(entry)")
+      and ordered(mac_handle, "guard installed(game, owned: SteamOwnedLibrary.shared.game(game.id)) else { return false }",
+                  "start(game, launch: launch)", "return true")
+      and "try resolve(game)" in mac_start
+      and "guard game.installed, account.downloads[game.id] == nil, GameMover.shared.moving == nil else {" in mac_resolve,
+      "Mac installs use the same Play, with Mac's own install, download and move gate")
 check("library.entries.first(where: { $0.id == id })\n"
       "                    ?? (id == LibraryEntry.desktopID ? LibraryEntry.desktopEntry : nil)" in start,
       "a program added from Files and the Windows desktop: the stored entry, or the desktop's stand-in before its first start")
@@ -147,10 +154,13 @@ rebuild = code(block(store, "private func rebuild()"))
 check("if entry.desktop == true {\n                if desktop { continue }" in rebuild
       and "if !desktop { games.append(localGame(.desktopEntry)) }" in rebuild,
       "the desktop BCD lists is the first stored desktop entry, else the stand-in (the classic Desktop button's rule)")
-check("library.steamEntry(installed, title: title)" in start
-      and "let title = SteamOwnedLibrary.enabled ? SteamOwnedLibrary.shared.game(appID)?.name ?? installed.name : installed.name" in start
-      and "func steamEntry(_ game: DockGame, title: String? = nil) -> LibraryEntry" in lib,
-      "a Steam game: the entry the classic Steam card opens Game details with (LibraryModel.steamEntry, the item's name)")
+steam_entry = code(block(lib, "func steamEntry(_ game: DockGame, title: String? = nil) -> LibraryEntry"))
+check(ordered(start, "let title = SteamOwnedLibrary.enabled ?", "SteamOwnedLibrary.shared.game(appID)?.catalogName",
+              "?? BCDSteamNames.title(appID,installed.name,nil)", ": BCDSteamNames.title(appID,installed.name,nil)",
+              "library.steamEntry(installed, title: title)")
+      and ordered(steam_entry, "entries.first(where: { $0.steamAppID == game.id })", "return entry",
+                  "LibraryEntry(title: title ?? game.name", "entry.steamAppID = game.id"),
+      "Steam keeps an existing profile, otherwise uses the catalog title or the installed-name fallback")
 check("if let blocker = SteamPlayCheck.blocker(entry) {\n                library.error = blocker\n                return\n            }" in start
       and ordered(start, "library.steamEntry(installed, title: title)", "SteamPlayCheck.blocker(entry)", "begin(entry, launch)"),
       "a Steam game: the Steam check (SteamPlayCheck.blocker) before Play, then Play")
@@ -189,10 +199,13 @@ live_files = {f.name: f.read_text() for f in sorted(APP.glob("BCD*.swift"))}
 # Settings' BCD Dock section calls that through BCDLiveStore.shared (BCDSettingsLive): neither starts anything itself.
 starters = (r"\brunWineFullSequence\b",
             r"(?<!self\.)(?<!let )(?<!func )(?<!BCDLiveStore\.shared\.)\bstartDock\((?!game, dock\.compactPool\))",
-            r"\bstartLibraryEntry\b", r"\blaunchLibraryEntry\b",
+            r"\bstartLibraryEntry\b", r"\blaunchLibraryEntry\b", r"\bstartPrepared(?:LibraryEntry|Dock)\b",
             r"requestLaunch", r"(?<!CATransaction)(?<!press\?)\.begin\(", r"configureLaunch", r"applyEnvironment", r"BCDLaunch\.",
             r"wine_process_(?!is_running\b)")
-found = {name: [w for w in starters if re.search(w, code(text))] for name, text in live_files.items()}
+found = {}
+for name, text in live_files.items():
+    stripped = code(text)
+    found[name] = [w for w in starters if re.search(w, stripped)]
 check(not any(found.values()), "no BCD file starts a game, a session or BCD Dock itself", str({k: v for k, v in found.items() if v}))
 check("func startDock(_ game: DockGame, _ compactPool: Bool) { settled { [weak self] in self?.dockStart?(game, compactPool) } }" in live_files["BCDLiveStore.swift"]
       and "live.dockStart = startDock" in live_files["BCDLiveFrontEnd.swift"]
@@ -201,47 +214,72 @@ check("func startDock(_ game: DockGame, _ compactPool: Bool) { settled { [weak s
 
 # ---- launchLibraryEntry: what every Play goes through ------------------------------------------
 launch = code(block(content, "private func launchLibraryEntry(_ entry: LibraryEntry)"))
-check(ordered(launch, "DeviceCapability.libraryRefusal(entry)", "GameRecommendations.prepare(&entry, new: isNew)",
-              "if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {",
-              "startDock(game, compactPool: MadeiraDockModel.shared.compactPool, profile: entry)",
-              "cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry) })",
-              "guard entry.steamProgram?.isEmpty == false else {",
-              "guard wine_process_is_running() == 0, wineserver_is_running() == 0, library.current == nil else {",
-              'MadeiraConfig.flag("MADEIRA_ONE_SESSION_PER_RUN")',
-              "jitReadyForLaunch(entry: entry.id, then: { startLibraryEntry(entry) })",
-              "startLibraryEntry(entry)"),
-      "Play: device gate, recommended settings, BCD Dock or \"The game\" (Steam Cloud, program), one session, JIT, start")
 started = code(block(content, "private func startLibraryEntry(_ entry: LibraryEntry)"))
-check(ordered(started, "try entry.validate()", "entry.configureLaunch()", "BCDLaunch.applyLibrary(entry, sessionLog: false)",
-              "LogStore.shared.startSessionLog(program: program)", "library.begin(entry, remember: !BCDLaunchersLive.isSetup(entry))",
-              "runWineFullSequence(profile: entry)"),   # a launcher's installer run (BCDLaunchersLive) is the one start the library does not remember
-      "Play with JIT on: the profile's checks, the game's options, its log, the session")
-dock = code(block(content, "private func startDock(_ game: DockGame, compactPool: Bool, profile: LibraryEntry? = nil)"))
+prepared = code(block(content, "private func startPreparedLibraryEntry("))
+idle = "guard wine_process_is_running() == 0, wineserver_is_running() == 0, library.current == nil else {"
+once = 'if LibraryModel.sessionsThisRun > 0, MadeiraConfig.flag("MADEIRA_ONE_SESSION_PER_RUN") {'
+check(ordered(launch, "DeckMacPorts.handle(game, launch: startMac) { return }",
+              "if let refusal = DeviceCapability.libraryRefusal(entry) { library.error = refusal; return }",
+              "if GameRecommendations.prepare(&entry, new: isNew) { library.save(entry) }",
+              "if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {",
+              "startDock(game, compactPool: MadeiraDockModel.shared.compactPool, profile: entry)", "return",
+              "guard cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry) }) else { return }",
+              "guard entry.steamProgram?.isEmpty == false else {", idle, once, "startLibraryEntry(entry)")
+      and ordered(started, "try entry.validate()", "let ready = entry",
+                  "guard jitReadyForLaunch(entry: ready.id, then: { startPreparedLibraryEntry(ready) }) else { return }",
+                  "startPreparedLibraryEntry(ready)")
+      and launch.count("startLibraryEntry(") == 1 and started.count("startPreparedLibraryEntry(") == 2
+      and "runWineFullSequence(" not in launch + started,
+      "Play: Mac dispatch, device gate, recommendations, Dock or direct (cloud and program), one session, preflight and JIT")
+check(ordered(prepared, "var entry = prepared.matchingPanel()", "let savedEntry = entry",
+              "entry = BCDLocalFXLive.session(savedEntry)", "try entry.validate()", "entry.configureLaunch()",
+              "BCDLaunch.applyLibrary(entry, sessionLog: false)", "LogStore.shared.startSessionLog(program: program)",
+              "library.begin(savedEntry, remember: !BCDLaunchersLive.isSetup(savedEntry))",
+              "runWineFullSequence(profile: entry)") and prepared.count("runWineFullSequence(") == 1,
+      "After JIT: validate and log the session profile, remember the saved entry except for installers, run once")
+dock = code(block(content, "private func startDock("))
+prepared_dock = code(block(content, "private func startPreparedDock("))
 settings_dock = code(block(content, "private func startDockFromSettings("))
 check(ordered(settings_dock, "$0.steamAppID == game.id", "!stored.startsSteamGameDirectly",
               "let profile = library.steamEntry(game)", "profile.gameConfigText != nil",
               "startDock(game, compactPool: compactPool, profile: profile)")
       and settings_dock.count("startDock(game, compactPool: compactPool)") == 2,
       "Settings Dock uses the saved profile for the same installed Steam game and otherwise uses the temporary session")
-check(ordered(dock, "jitReadyForLaunch(entry: profile?.id,",
-              "cloudClear(game.id, name: game.name, retry:",
-              "try MadeiraDock.validate(game, drive: MadeiraDock.drive)", "try profile?.validate()",
-              "if let profile { BCDLaunch.applyLibrary(profile, sessionLog: false) }",
-              "DockInstallers.prepare(game, drive: MadeiraDock.drive, prefix: MadeiraDock.prefix,",
-              "if let profile { library.begin(profile, dock: game) }", "runWineFullSequence(profile: profile)"),
-      "BCD Dock: JIT (the library's prompt), Steam Cloud, the checks, the one-time installs, the game's session")
+check(ordered(dock, "guard !DockStartScreen.launchGate.busy(", "DeckMacPorts.handle(game, launch: startMac) { return }",
+              "guard cloudClear(game.id, name: dockTitle, retry: { startDock(game, compactPool: compactPool, profile: originalProfile) }) else { return }",
+              idle, once, "await SteamOwnedLibrary.shared.launchOptions(appID: game.id)",
+              "guard !Task.isCancelled, library.current == nil", "guard DeckPartnerInstaller.shared.prepare(",
+              "let play = { startPreparedDock(game, compactPool:compactPool, profile:originalProfile, options:options, dockTitle:dockTitle) }",
+              "guard jitReadyForLaunch(entry:originalProfile?.id, then:play) else { return }", "play()")
+      and dock.count("startPreparedDock(") == dock.count("play()") == 1 and "runWineFullSequence(" not in dock,
+      "Dock: Mac dispatch, cloud, single session and partner preparation precede the JIT-gated launch")
+check(ordered(prepared_dock, "try MadeiraDock.validate(game, drive: MadeiraDock.drive)",
+              "profile = BCDLocalFXLive.session(originalProfile.matchingPanel(),option:selected)", "try profile?.validate()",
+              "BCDLaunch.applyLibrary(profile, sessionLog: false)", "await SteamOwnedLibrary.shared.prepareDock()",
+              "guard StikJITHelper.ready, wine_process_is_running() == 0, wineserver_is_running() == 0,",
+              "library.current == nil else {", "DockInstallers.prepare(game, drive: MadeiraDock.drive, prefix: MadeiraDock.prefix,",
+              "if let profile { library.begin(profile, dock: game) }", "remember: false, dock: game)",
+              "beginRecordedSession(originalProfile)", "runWineFullSequence(profile: profile,")
+      and prepared_dock.count("runWineFullSequence(") == 1,
+      "Dock: validate, apply session options, recheck after waiting, prepare installs, record the original profile and run once")
 jit = code(block(content, "private func jitReadyForLaunch("))
-check(ordered(jit, "if StikJITHelper.ready { return true }", "if let launch {", "launchAfterJIT = launch",
-              "library.startingJIT = entry", "if jitStatus != .testing { enableJIT() }"),
-      "JIT off: Play turns JIT on itself and starts the game once it is (the library's JIT prompt)")
+ended = code(block(content, "private func launchAfterJITEnded("))
+enable = code(block(content, "private func enableJIT()"))
+check(ordered(jit, "if StikJITHelper.ready {", "DeckJITNetwork.shared.adoptIfNeeded()", "return true",
+              "if let launch {", "launchAfterJIT = launch", "library.startingJIT = entry",
+              "if jitStatus != .testing { enableJIT() }")
+      and ordered(enable, "jitCoordinator.enable(forPlay: launchAfterJIT != nil)", "case .success:",
+                  "launchAfterJITEnded(started: true)", "case .failure(", "launchAfterJITEnded(started: false)")
+      and ordered(ended, "launchAfterJIT = nil", "library.startingJIT = nil", "guard started, StikJITHelper.ready", "launch()"),
+      "JIT: adopt a ready connection or resume the pending Play on successful completion")
 begin = code(block(lib, "func begin(_ entry: LibraryEntry, remember: Bool = true, dock: DockGame? = nil)"))
-check("if AutoTune.enabled { AutoTune.sessionBegan(entry, remember: remember, dockWithoutEntry: dock != nil && !remember) }" in begin
-      and "if remember { var played = entry; played.lastPlayed = Date(); save(played) }" in begin,
-      "the session start: auto-tune's marker (when on) and the entry saved as played, for both interfaces")
+check(ordered(begin, "if deckTool == nil && AutoTune.enabled { AutoTune.sessionBegan(entry, remember: remember, dockWithoutEntry: dock != nil && !remember) }",
+              "current = entry.id", "if remember { var played = entry; played.lastPlayed = Date(); save(played) }"),
+      "Session start: auto-tune only outside temporary tools, stamp only remembered games as played")
 check("library.$current.sink { [weak self] current in self?.session(running: current != nil) }" in store,
       "BCD's in-game state follows the session LibraryModel.begin starts")
 
-# ---- GOG: its own hook, then the same Play; Epic (M0): listed as not installed by its hook, started by nothing --
+# ---- GOG and Epic: their own hooks, then the same Play ----------------------------------------
 gog_live = (APP / "BCDGOG/BCDLiveStoreGOG.swift").read_text()
 gog_core = (APP / "BCDGOG/BCDGOG.swift").read_text()
 queue_src = (APP / "BCDContent/BCDContentQueue.swift").read_text()
@@ -281,7 +319,7 @@ check('guard case .steam(let appID)? = BCDLiveID.parse(game.id) else { return }'
       and "if gog(.install, game.id) { return }" in block(store, "func install(_ game: BCDGame, place: BCDInstallPlace)")
       and "if epic(.install, game.id, place: place) { return }" in block(store, "func install(_ game: BCDGame, place: BCDInstallPlace)")
       and "guard front == .steam else { return }" in block(store, "func signIn(_ front: BCDStoreFront)"),
-      "Install and sign-in: GOG's and Epic's hooks first (Epic's Install only says it comes later), then Steam")
+      "Install and sign-in: GOG's and Epic's hooks first, then Steam")
 
 # ---- downloads: the classic calls, at once; the background task untouched ----------------------
 download = code(block(store, "private func download(_ appID: Int, library: String? = nil)"))
@@ -356,7 +394,7 @@ ci = R / ".github/workflows/build-ipa.yml"
 if ci.exists():
     check("run: python3 tests/host/check-bcd-launch.py --require-swift" in ci.read_text(), "CI runs this check")
 
-# ---- behaviour: Game details' check, compiled ----------------------------------------------------
+# ---- behaviour: compile the Play routes, Steam checks and JIT callbacks -------------------------
 SWIFTC = os.environ.get("SWIFTC") or shutil.which("swiftc")
 rules_fn = block(games[games.index("enum SteamGamesRules {"):], "static func blocker(installed: Bool, client: Bool, signedIn: Bool, updating: Bool = false) -> String?")
 direct_fn = block(games[games.index("enum SteamDirectStart {"):], "static func blocker(installed: Bool, program: String?, updating: Bool = false) -> String?")
@@ -365,13 +403,38 @@ live_id = block(store, "enum BCDLiveID {")
 PROGRAM = r'''
 import Foundation
 struct LibraryEntry {
+    static let desktopID = UUID()
+    static var desktopEntry: LibraryEntry { LibraryEntry(id: desktopID, desktop: true) }
+    var id = UUID()
+    var title = ""
+    var relativePath = ""
+    var bits = 0
+    var desktop: Bool?
+    var folderBytes: Int64?
     var steamAppID: Int?
     var steamStart: String?
     var steamProgram: String?
     var startsSteamGameDirectly: Bool { steamAppID != nil && steamStart == "game" }
 }
-struct DockGame { var id: Int; var installed: Bool }
-final class SteamOwnedLibrary { static let shared = SteamOwnedLibrary(); var downloads: [Int: Int] = [:] }
+struct DockGame {
+    var id: Int; var installed: Bool; var name = "Installed"
+    var library = "Library"; var installDir = "Game"
+    var deckMac = false, deckMacReady = false
+    var deckDepotIDs: Set<Int> = []
+}
+NAMES
+struct SteamOwnedGame {
+    var id: Int; var name: String; var simplifiedName: String?
+    var deckMacDepots: Set<Int>?
+    CATALOG
+}
+final class SteamOwnedLibrary {
+    static let shared = SteamOwnedLibrary()
+    static var enabled = true
+    var downloads: [Int: Int] = [:]
+    var item: SteamOwnedGame?
+    func game(_ id: Int) -> SteamOwnedGame? { item?.id == id ? item : nil }
+}
 final class SteamGamesModel { static let shared = SteamGamesModel(); var games: [DockGame] = [] }
 enum MadeiraDock { static var clientInstalled = true }
 enum SteamSignIn { static var isSignedIn = true }
@@ -385,6 +448,72 @@ enum SteamPlayCheck {
 BLOCKER
 }
 LIVEID
+// Exercise the real route up to ContentView's injected Play. Keep the filesystem,
+// UI, account backends and JIT transport out of this host test.
+enum SteamInstallFiles { static func sizeOnDisk(appID: Int, steamApps: URL) -> Int64? { nil } }
+final class LibraryModel {
+    static let shared = LibraryModel()
+    static let drive = URL(fileURLWithPath: "/")
+    var entries: [LibraryEntry] = []
+    var desktopHome = false
+    var current, startingJIT: UUID?
+    var error, jitNotice: String?
+    STEAMENTRY
+}
+enum DeckMacPorts {
+    MACINSTALLED
+}
+enum BCDDesktopHint { static func arm(games: Int) {} }
+enum BCDGraphicsTip {
+    static var pending = false
+    static func due(_ entry: LibraryEntry) -> Bool { pending }
+    static func markShown(_ entry: LibraryEntry) { pending = false }
+}
+struct BCDGame { let id: String }
+struct LogStore {
+    enum Level { case error }
+    static let shared = LogStore()
+    func log(_ text: String, level: Level? = nil) {}
+}
+final class PlayProbe {
+    var startingGame: String?
+    var graphicsTip: LibraryEntry?
+    var launch: ((LibraryEntry) -> Void)?
+    struct Store { var games: [BCDGame] = [] }
+    let store = Store()
+    var refreshed = false
+    func refreshLibrary() { refreshed = true }
+    var starting = false
+    func settled(_ work: () -> Void) { work() }
+    func play(_ id: String) { play(BCDGame(id: id)) }
+    PLAY
+    HOOKS
+    START
+    TIP
+    ANSWER
+}
+enum StikJITHelper {
+    static var ready = false, flaggedWithoutDebugger = false
+    static let noDebuggerMessage = "No debugger"
+}
+final class DeckJITNetwork {
+    static let shared = DeckJITNetwork()
+    var busy = false, adopted = false
+    func adoptIfNeeded() { adopted = true }
+    func finish(reason: String) {}
+}
+var running = 0
+func wine_process_is_running() -> Int { running }
+final class JITProbe {
+    enum Status { case off, testing }
+    var jitStatus = Status.off
+    let library = LibraryModel.shared, logStore = LogStore.shared
+    var launchAfterJIT: (() -> Void)?
+    var requests = 0
+    func enableJIT() { requests += 1; jitStatus = .testing }
+    GATE
+    ENDED
+}
 var failed = 0
 func expect(_ cond: Bool, _ what: String) { print((cond ? "PASS: " : "FAIL: ") + what); if !cond { failed += 1 } }
 func reset() {
@@ -422,6 +551,101 @@ expect(BCDLiveID.parse(BCDLiveID.steam(620)) == .steam(620) && BCDLiveID.parse(B
        "Steam and library ids round-trip")
 expect(BCDLiveID.parse("epic.deathsdoor") == nil && BCDLiveID.parse("gog.moonscars") == nil && BCDLiveID.parse("steam.x") == nil,
        "BCDLiveID: Epic, GOG (its hook's) and malformed ids are none of Steam's or the library's")
+let store = PlayProbe(), library = LibraryModel.shared
+var launches: [LibraryEntry] = []
+store.launch = { launches.append($0) }
+let local = LibraryEntry(id: uuid, title: "From Files")
+library.entries = [local]
+let steam = BCDLiveID.steam(620)
+library.current = uuid
+store.play(steam)
+expect(launches.isEmpty, "do not dispatch a second game during an active session")
+library.current = nil
+SteamOwnedLibrary.shared.item = SteamOwnedGame(id: 620, name: "Catalog", simplifiedName: "目录名")
+for (id, title) in [("gog", "gog"), ("epic", "epic"), ("ea", "ea"), ("amazon", "amazon"),
+                    (BCDLiveID.local(local.id), local.title), (BCDLiveID.local(LibraryEntry.desktopID), ""), (steam, "目录名")] {
+    launches = []
+    BCDGraphicsTip.pending = true
+    store.play(id)
+    let route = id == BCDLiveID.local(LibraryEntry.desktopID) ? "desktop" : String(id.prefix { $0 != "." })
+    expect(launches.isEmpty && store.graphicsTip?.title == title, "graphics tip holds \(route)")
+    store.graphicsTipAnswered()
+    store.graphicsTipAnswered()
+    expect(launches.map { $0.title } == [title] && !BCDGraphicsTip.pending, "acknowledging the tip plays \(route) once")
+}
+expect(launches.first?.steamAppID == 620, "Steam profile belongs to the selected app")
+launches = []
+SteamOwnedLibrary.shared.item?.simplifiedName = nil
+store.play(steam)
+SteamOwnedLibrary.enabled = false
+store.play(steam)
+SteamOwnedLibrary.enabled = true
+SteamOwnedLibrary.shared.item = nil
+store.play(steam)
+let saved = LibraryEntry(title: "Custom", relativePath: "Old", steamAppID: 620)
+library.entries = [saved]
+store.play(steam)
+expect(launches.last?.id == saved.id && launches.last?.relativePath == "Library/common/Game",
+       "the stored profile follows the current Steam install")
+expect(launches.map { $0.title } == ["Catalog", "Installed", "Installed", "Custom"], "Steam title fallback and saved title")
+launches = []
+store.play("unknown.620")
+store.play(BCDLiveID.local(UUID()))
+SteamOwnedLibrary.shared.downloads[620] = 1
+store.play(steam)
+expect(launches.isEmpty && library.error == updating, "unknown, removed and updating Windows games do not start")
+launches = []
+SteamOwnedLibrary.shared.downloads = [:]
+SteamGamesModel.shared.games = []
+store.play(steam)
+expect(store.refreshed && launches.isEmpty, "missing Steam install refreshes instead of starting")
+launches = []
+SteamGamesModel.shared.games = [DockGame(id: 620, installed: true, deckMac: true)]
+MadeiraDock.clientInstalled = false
+BCDGraphicsTip.pending = true
+store.play(steam)
+expect(launches.map { $0.title } == ["Custom"] && store.graphicsTip == nil, "Mac dispatch does not need the Windows client or tip")
+
+launches = []
+SteamOwnedLibrary.shared.item = SteamOwnedGame(id: 620, name: "Catalog", deckMacDepots: [11])
+SteamGamesModel.shared.games = [DockGame(id: 620, installed: true, deckDepotIDs: [22])]
+store.play(steam)
+expect(launches.isEmpty, "unrelated depots cannot bypass the Windows blocker")
+SteamGamesModel.shared.games = [DockGame(id: 620, installed: true, deckDepotIDs: [11, 22])]
+store.play(steam)
+expect(launches.count == 1, "imported Mac installs use the same Mac route")
+
+let probe = JITProbe()
+var resumed: [UUID] = []
+func request(_ id: UUID) -> Bool {
+    probe.jitReadyForLaunch(entry: id, then: { resumed.append(id) })
+}
+DeckJITNetwork.shared.busy = true
+expect(!request(uuid) && probe.launchAfterJIT == nil && probe.requests == 0, "busy JIT transport refuses a new launch")
+DeckJITNetwork.shared.busy = false
+expect(!request(uuid) && !request(UUID()) && library.startingJIT == uuid && probe.requests == 1,
+       "a second Play cannot replace the pending launch")
+StikJITHelper.ready = true
+probe.launchAfterJITEnded(started: true)
+probe.launchAfterJITEnded(started: true)
+expect(resumed == [uuid] && library.startingJIT == nil, "successful JIT resumes only the original game, once")
+resumed = []
+expect(request(uuid) && DeckJITNetwork.shared.adopted && probe.requests == 1 && resumed.isEmpty,
+       "ready JIT leaves the immediate launch to its caller")
+for reason in ["failure", "not ready", "session", "process"] {
+    StikJITHelper.ready = false
+    probe.jitStatus = .off
+    resumed = []
+    expect(!request(uuid) && library.startingJIT == uuid, "queue before \(reason)")
+    StikJITHelper.ready = reason != "not ready"
+    library.current = reason == "session" ? uuid : nil
+    running = reason == "process" ? 1 : 0
+    probe.launchAfterJITEnded(started: reason != "failure")
+    expect(resumed.isEmpty && probe.launchAfterJIT == nil && library.startingJIT == nil,
+           "no stale JIT continuation after \(reason)")
+    library.current = nil
+    running = 0
+}
 exit(failed == 0 ? 0 : 1)
 '''
 if not SWIFTC:
@@ -429,19 +653,28 @@ if not SWIFTC:
     if args.require_swift:
         check(False, "swiftc is required (--require-swift)")
 else:
-    source = (PROGRAM.replace("RULES", rules_fn).replace("DIRECT", direct_fn)
-              .replace("BLOCKER", steam_blocker).replace("LIVEID", live_id))
+    names = block((APP / "SwiftSteam/Library/SteamAppInfo.swift").read_text(), "enum BCDSteamNames {")
+    hook_stubs = "\n".join(f'func {name}PlayEntry(_ game: BCDGame) -> LibraryEntry? {{ '
+                           f'game.id == "{name}" ? LibraryEntry(title: game.id) : nil }}' for name in hooks)
+    snippets = {
+        "RULES": rules_fn, "DIRECT": direct_fn, "BLOCKER": steam_blocker, "LIVEID": live_id,
+        "NAMES": names, "CATALOG": block(owned, "var catalogName: String"),
+        "MACINSTALLED": block(mac, "static func installed(_ game: DockGame,"), "PLAY": play_game,
+        "STEAMENTRY": steam_entry, "HOOKS": hook_stubs, "START": start, "TIP": tip, "ANSWER": answered,
+        "GATE": jit.removeprefix("private "), "ENDED": ended.removeprefix("private "),
+    }
+    source = re.sub(r"(?m)^ *([A-Z]+)$", lambda match: snippets[match[1]], PROGRAM)
     with tempfile.TemporaryDirectory(prefix="bcd-launch-") as tmp:
         folder = Path(tmp)
         (folder / "main.swift").write_text(source)
         exe = folder / "check"
         build = subprocess.run([SWIFTC, "-swift-version", "5", "-o", str(exe), str(folder / "main.swift")],
                                capture_output=True, text=True)
-        check(build.returncode == 0, "SteamPlayCheck.blocker and BCDLiveID compile on the host with stubs", build.stderr[-3000:])
+        check(build.returncode == 0, "Play routes, Steam checks, IDs and JIT continuation compile on the host with stubs", build.stderr[-3000:])
         if build.returncode == 0:
             result = subprocess.run([str(exe)], capture_output=True, text=True)
             sys.stdout.write(result.stdout)
-            check(result.returncode == 0, "the Steam check Game details asked and BCD's ids behave as the classic library did", result.stderr[-2000:])
+            check(result.returncode == 0, "Play routes, Steam checks, IDs and JIT continuation behave as expected", result.stderr[-2000:])
 
 print("check-bcd-launch:", "FAIL" if failures else "PASS")
 sys.exit(1 if failures else 0)
