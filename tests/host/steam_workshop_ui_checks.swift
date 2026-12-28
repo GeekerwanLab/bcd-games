@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-28 for GLaDiOS. Test the subscription, download and removal promises in the current rule values.
 // The Steam Workshop pages' values, words and rules (app/Madeira/BCDWorkshop.swift), compiled and run by tests/host/check-steam-workshop.py with
 // the page's rules (BCDGamePage.swift above its views) and BCDStore.swift. Synthetic items: no Steam, no network.
 
@@ -62,15 +63,26 @@ func buttons(_ item: BCDWorkshopListing, _ status: BCDWorkshopStatus, ready: Boo
         check("an item that cannot be downloaded offers no download", !buttons(removed, plain).contains(.download) && !buttons(guide, plain).contains(.download))
 
         // ---- what asks first
+        // The dependency supplies rule values. Rendering through the host's language bundle is a separate check.
+        func says(_ action: BCDWorkshop.Action, _ english: String, _ chinese: String, item: BCDWorkshopListing = content) -> Bool {
+            guard let message = BCDWorkshop.question(action, item)?.message else { return false }
+            return message.contains(english) || message.contains(chinese)
+        }
         check("subscribing asks, and says it changes the Steam account and shows on the PC",
-              BCDWorkshop.question(.subscribe, content)?.message.contains("Steam account's subscriptions") == true
-              && BCDWorkshop.question(.subscribe, content)?.message.contains("shows on your PC too") == true
+              says(.subscribe, "Steam account's subscriptions", "将添加到你的 Steam 创意工坊订阅中")
+              && says(.subscribe, "shows on your PC too", "在电脑上也会显示")
               && BCDWorkshop.question(.subscribe, content)?.destructive == false)
+        check("subscribing promises a download beside the game and includes its size only when known",
+              says(.subscribe, "GLaDiOS then downloads it (48 MB) beside the game.", "GLaDiOS 随后会将其下载 (48 MB)到游戏目录旁。")
+              && says(.subscribe, "GLaDiOS then downloads it beside the game.", "GLaDiOS 随后会将其下载到游戏目录旁。",
+                      item: BCDWorkshopListing(id: 9, title: "x")))
         check("unsubscribing asks, in both forms; the one that removes files is destructive",
               BCDWorkshop.question(.unsubscribeAndRemove, content)?.destructive == true && BCDWorkshop.question(.unsubscribeKeep, content)?.destructive == false
-              && BCDWorkshop.question(.unsubscribeKeep, content)?.message.contains("files stay") == true)
+              && says(.unsubscribeKeep, "files stay on this device", "文件将保留在本机")
+              && says(.unsubscribeAndRemove, "deletes its files from this device", "会删除这台设备上的相关文件"))
         check("removing files asks, and says the subscriptions stay",
-              BCDWorkshop.question(.remove, content)?.message.contains("subscriptions stay as they are") == true && BCDWorkshop.question(.remove, content)?.destructive == true)
+              says(.remove, "subscriptions stay as they are", "Steam 账户的订阅保持不变")
+              && BCDWorkshop.question(.remove, content)?.destructive == true)
         check("a download, an update and a stop go ahead at once (they change no account)",
               BCDWorkshop.question(.download, content) == nil && BCDWorkshop.question(.update, content) == nil && BCDWorkshop.question(.stop, content) == nil)
         check("the item's name is in every question that names it", [BCDWorkshop.Action.subscribe, .unsubscribeKeep, .unsubscribeAndRemove, .remove].allSatisfy {
