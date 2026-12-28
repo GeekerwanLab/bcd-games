@@ -4,10 +4,11 @@
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 # Portions copyright 2026 creeper4004: colour profiles and Settings > Appearance, from thebcd69/bcd-games pull request #27; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+# Modified 2026-12-28 for GLaDiOS: compile and cache the current simulator interface.
 """Build BCD's interface for the simulator and photograph it on many device sizes.
 
-The preview app is the app's BCD*.swift interface files (the ones that never touch the
-engine) plus app/BCDPreview (sample data), compiled with swiftc for the simulator: no
+The preview app combines the BCD and GLaDiOS interface files with app/BCDPreview
+sample data. It builds with swiftc for the simulator and needs no
 Xcode project, no engine, no signing material. Then every requested screen is opened on
 every requested simulator, in landscape and/or portrait, and saved as a PNG; a contact
 sheet puts them side by side.
@@ -187,20 +188,34 @@ def fetch_art():
         _fetch_art()
 
 
+def _sources(madeira):
+    """One input list for swiftc and the build cache, including the generated settings."""
+    deck = ROOT / "app/GLaDiOS"
+    # DeckResolutionPicker produces engine settings for BCDGamePageLive only.
+    # Its ResolutionChoices live in GuestDisplay alongside the Wine display bridge.
+    return (sorted(p for p in madeira if p.name not in ENGINE_BOUND)
+            + [APP / "ConfigCatalog.swift", APP / "ConfigCatalog.generated.swift"]
+            + sorted(deck.glob("Core/*.swift"))
+            + sorted(p for p in deck.glob("App/Views/*.swift") if p.name != "DeckResolutionPicker.swift")
+            + sorted(deck.glob("App/Integration/*.swift"))
+            + sorted(PREVIEW.glob("*.swift")))
+
+
 def _build(out):
     app = out / "BCDPreview.app"
     shutil.rmtree(app, ignore_errors=True)
     app.mkdir(parents=True)
     sdk = run(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"]).strip()
     arch = "arm64" if os.uname().machine == "arm64" else "x86_64"
-    sources = sorted(p for p in APP.glob("BCD*.swift") if p.name not in ENGINE_BOUND) + sorted(PREVIEW.glob("*.swift"))
+    sources = _sources(APP.glob("BCD*.swift"))
     run(["xcrun", "swiftc", "-target", f"{arch}-apple-ios18.0-simulator", "-sdk", sdk, "-parse-as-library",
-         "-module-name", "BCDPreview", "-Onone", "-D", "BCD_PREVIEW", "-o", str(app / "BCDPreview")] + [str(s) for s in sources])
+         "-module-name", "BCDPreview", "-Onone", "-D", "BCD_PREVIEW", "-D", "IDECK_PREVIEW",
+         "-I", str(ROOT / "app/GLaDiOS/Runtime/Files"), "-o", str(app / "BCDPreview")] + [str(s) for s in sources])
     assets = out / "Assets.xcassets"
     shutil.rmtree(assets, ignore_errors=True)
     assets.mkdir()
     (assets / "Contents.json").write_text('{"info":{"author":"xcode","version":1}}')
-    shutil.copytree(APP / "Assets.xcassets" / "BCDLogo.imageset", assets / "BCDLogo.imageset")
+    shutil.copytree(APP / "Assets.xcassets" / "GLaDiOSMark.imageset", assets / "GLaDiOSMark.imageset")
     for artwork in sorted((APP / "Assets.xcassets").glob("BCDSleeve*.imageset")):
         shutil.copytree(artwork, assets / artwork.name)
     shutil.copytree(APP / "Assets.xcassets" / "AppIcon.appiconset", assets / "AppIcon.appiconset")
@@ -276,10 +291,11 @@ def _build_key():
     for name in ("SDKSettings.json", "SDKSettings.plist"):
         path = sdk / name
         add(name, path.read_bytes() if path.exists() else b"absent")
-    sources = sorted(p for p in APP.glob("BCD*.swift") if p.name not in ENGINE_BOUND) + sorted(PREVIEW.glob("*.swift"))
+    sources = _sources(APP.glob("BCD*.swift"))
     for path in sources:
         add(str(path.relative_to(ROOT)), path.read_bytes())
-    for name in ("BCDLogo.imageset", "AppIcon.appiconset", *sorted(p.name for p in (APP / "Assets.xcassets").glob("BCDSleeve*.imageset"))):
+    add("DeckCompression", _tree_digest(ROOT / "app/GLaDiOS/Runtime/Files/DeckCompression"))
+    for name in ("GLaDiOSMark.imageset", "AppIcon.appiconset", *sorted(p.name for p in (APP / "Assets.xcassets").glob("BCDSleeve*.imageset"))):
         add(name, _tree_digest(APP / "Assets.xcassets" / name))
     add("BCDThemes.json", (APP / "BCDThemes.json").read_bytes())
     # Store pictures are resources of the signed preview, not compiler inputs.

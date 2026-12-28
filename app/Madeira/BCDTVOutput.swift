@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-28 for GLaDiOS: preserve the legacy TV scene with the iOS 26 SDK.
 
 import SwiftUI
 import UIKit
@@ -162,9 +163,11 @@ extension UIApplication {
 /// so TV mode works on iOS 27 SDK builds while keeping `Info.plist` for iOS 18–26.
 struct BCDTVAccessoryBridge: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIViewController {
+        #if compiler(>=6.4)
         if #available(iOS 27.0, *) {
             return BCDTVAccessoryController()
         }
+        #endif
         let vc = UIViewController()
         vc.view.isHidden = true
         vc.view.isUserInteractionEnabled = false
@@ -172,18 +175,24 @@ struct BCDTVAccessoryBridge: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        #if compiler(>=6.4)
         if #available(iOS 27.0, *), let controller = uiViewController as? BCDTVAccessoryController {
             controller.syncAccessoryState()
         }
+        #endif
     }
 
     static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator: ()) {
+        #if compiler(>=6.4)
         if #available(iOS 27.0, *), let controller = uiViewController as? BCDTVAccessoryController {
             controller.teardown()
         }
+        #endif
     }
 }
 
+// The Xcode 27 toolchain is the first to provide the scene accessory API.
+#if compiler(>=6.4)
 @available(iOS 27.0, *)
 private final class BCDTVAccessoryController: UIViewController {
     private var registration: UISceneAccessoryRegistration?
@@ -233,3 +242,4 @@ private final class BCDTVAccessoryController: UIViewController {
         }
     }
 }
+#endif

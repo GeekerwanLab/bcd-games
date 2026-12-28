@@ -2,6 +2,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Portions copyright 2026 sky9662: multiselect and alignment guides in the touch-control editor, from thebcd69/bcd-games pull request #69
+// Modified 2026-12-28 for GLaDiOS: bind the current play bar to the touch and session samples.
 
 import SwiftUI
 import UIKit
@@ -25,6 +26,7 @@ import UIKit
     @Published var selectedIDs: Set<UUID> = []
     private var dragOrigins: [UUID: CGPoint] = [:]
     @Published var visible = true
+    @Published var editing = false
     @Published var opacity = 0.7
     @Published var layoutScale = 1.0
     @Published var layouts = BCDTouchLayouts()
@@ -32,7 +34,8 @@ import UIKit
     var held: [UUID: CGSize] = [:]
     private var baseline: [BCDTouchItem] = []
 
-    init(keys: Bool = false, screen: CGSize = CGSize(width: 844, height: 390)) {
+    init(keys: Bool = false, screen: CGSize = CGSize(width: 844, height: 390), visible: Bool = true) {
+        self.visible = visible
         configure(keys: keys, screen: screen)
     }
 
@@ -155,12 +158,12 @@ import UIKit
         layouts.activeID = layouts.entries.last?.id
     }
     func revert() { items = baseline; select(nil) }
-    func done() { select(nil) }
+    func done() { select(nil); editing = false }
     func chooseLayout(_ id: String, keepCurrentFirst: Bool) { layouts.activeID = id; layouts.unsaved = false }
     func newLayout(keepCurrentFirst: Bool) { saveAsNewLayout(); items = []; baseline = [] }
     func deleteLayout(_ id: String) { layouts.entries.removeAll { $0.id == id }; layouts.activeID = "builtin.xbox" }
     func setVisible(_ on: Bool) { visible = on }
-    func editControls() {}
+    func editControls() { visible = true; editing = true }
 
     private func update(_ id: UUID, _ change: (inout BCDTouchItem) -> Void) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
@@ -270,17 +273,31 @@ struct BCDTouchPreviewRoot: View {
     }
 }
 
-private struct BCDTouchPreviewCase: View {
+// Both the standalone touch screens and BCDSessionLayer use the real DeckPlayBar.
+typealias DeckPlayLive = BCDTouchPreviewCase
+struct BCDTouchPreviewCase: View {
     let spec: String
     let screen: CGSize
     let insets: EdgeInsets
     @StateObject private var model: BCDTouchPreviewModel
 
+    @State private var picking: Bool
+    @State private var menuShown = false
+    private var report: ((CGRect) -> Void)?
+    private var openMenu: (() -> Void)?
+
+    init(viewport: CGSize, insets: EdgeInsets, report: @escaping (CGRect) -> Void, menu: @escaping () -> Void) {
+        self.init(spec: "session", screen: viewport, insets: insets)
+        self.report = report
+        openMenu = menu
+    }
+
     init(spec: String, screen: CGSize, insets: EdgeInsets) {
         self.spec = spec
         self.screen = screen
         self.insets = insets
-        _model = StateObject(wrappedValue: BCDTouchPreviewModel())
+        _model = StateObject(wrappedValue: BCDTouchPreviewModel(visible: spec != "session"))
+        _picking = State(initialValue: spec == "touch-picker")
     }
 
     private var custom: Bool { spec == "touch-custom" || spec == "touch-look" || spec == "touch-text" }
@@ -292,18 +309,18 @@ private struct BCDTouchPreviewCase: View {
         if spec == "touch-look" || spec == "touch-text" { model.selected = model.items.first { $0.customText == "INV" }?.id }
     }
 
-    private var editing: Bool { spec == "touch-editor" || spec == "touch-layouts" || spec == "touch-look" || spec == "touch-text" }
+    private var editing: Bool { model.editing || spec == "touch-editor" || spec == "touch-layouts" || spec == "touch-look" || spec == "touch-text" }
 
     var body: some View {
         ZStack(alignment: .top) {
             // touch-off: the game's picture alone, to measure what the controls cost (footprint).
-            if spec != "touch-menu" && spec != "touch-off" {
+            if model.visible && spec != "touch-menu" && spec != "touch-off" {
                 BCDTouchLayer(items: model.items, screen: screen, layoutScale: model.layoutScale,
                               opacity: editing ? 1 : model.opacity, editing: editing, selected: model.selected,
                               selectedIDs: model.selectedIDs,
                               input: model, arranging: model, look: BCDTouchLookModel.shared.look)   // -BCDLook body,accent,icons,press (round 604)
             }
-            switch spec {
+            switch model.editing ? "touch-editor" : spec {
             case "touch-editor", "touch-layouts":
                 BCDTouchEditor(state: model.editorState, screen: screen, insets: insets, actions: model,
                                showLayouts: spec == "touch-layouts")
@@ -312,11 +329,15 @@ private struct BCDTouchPreviewCase: View {
                 BCDTouchEditor(state: model.editorState, screen: screen, insets: insets, actions: model,
                                tab: .look, typing: spec == "touch-text")
                     .id(model.selected)
-            case "touch-keys":
+            case "touch-keys", "touch-picker", "session":
                 bar
-            case "touch-picker":
-                bar
-                BCDTouchLayoutPicker(layouts: model.layouts, screen: screen, actions: model, close: {}, finished: { _ in })
+                if picking {
+                    BCDTouchLayoutPicker(layouts: model.layouts, screen: screen, actions: model,
+                                         close: { picking = false }, finished: { editor in
+                        picking = false
+                        if editor { model.editControls() }
+                    })
+                }
             case "touch-menu":
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -340,8 +361,16 @@ private struct BCDTouchPreviewCase: View {
     }
 
     private var bar: some View {
-        BCDTouchPlayBar(visible: true, showsLayouts: true, keyboard: {}, toggleVisible: {}, layouts: {}, edit: {}, menu: {})
-            .frame(width: screen.width)
+        DeckPlayBar(viewport: screen, insets: insets, visible: model.visible, showsLayouts: true,
+                    obstacles: model.visible ? DeckPlayLayout.controls(model.items, scale: model.layoutScale,
+                                                                        area: CGRect(origin: .zero, size: screen)) : [],
+                    report: { report?($0) }, keyboard: { model.send(.toggleKeyboard) },
+                    toggleVisible: { model.setVisible(!model.visible) }, layouts: { picking = true },
+                    edit: model.editControls, menu: openMenu ?? { menuShown = true })
+            .sheet(isPresented: $menuShown) {
+                BCDTouchMenuSection(state: model.menuState, actions: model,
+                                    opened: { menuShown = false }, focusPrefix: nil)
+            }
     }
 }
 
