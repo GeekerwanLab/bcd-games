@@ -14,14 +14,13 @@ Source checks (every host):
      the JIT connection fixes), Steam's error, first-run setup, the ended desktop's surface, a
      refresh when BCD comes back; its page closes on the same notices. Added by the audit: the
      note while a start waits for its Steam Cloud saves (static: nothing animates on its own).
-  3. Steam downloads go on in the background (iOS 26+) and notify in BCD's interface too:
-     BCDLiveStore starts SteamOwnedLibrary, which attaches SteamDownloadBackground; Info.plist
-     permits the download and pairing continued-processing tasks.
+  3. Steam can request continued processing on iOS 26+. Check the request, progress,
+     foreground resume and background outcome notifications, including their opt-outs.
   4. Downloads tab: every download has buttons (Pause, Resume or Try again, and Cancel, which
      asks first, in the row, so a controller can answer), all reachable by the controller; a
      failed download's main button asks for it again; the note on leaving BCD follows the iOS
-     version (no "Keep BCD open").
-  5. Links: the bcd scheme, Home Screen links built with it, the JIT shortcut's callbacks.
+     version without promising that iOS always grants continued processing.
+  5. Files, both JIT callback handlers and Home Screen links (the bcd scheme).
   6. Messages the engine shows in BCD's interface name no place only the classic interface
      has (Settings › Steam, Game details ›).
   7. No "Madeira" in a string a person reads: the app's name (bcd_brand's rule) and the fork's
@@ -33,6 +32,7 @@ Behaviour (swiftc on the host; --require-swift makes its absence a failure):
 
   check-parity.py [--require-swift]
 """
+# Modified 2026-12-28 for GLaDiOS. Follow the current prompts, downloads, credits and URL dispatch.
 import argparse
 import importlib.util
 import os
@@ -147,18 +147,28 @@ body_chrome = block(content, "    private func appChrome<Root: View>(_ root: Roo
 check("BCDLiveFrontEnd(play: launchLibraryEntry" in fronts and "LibraryView(" not in fronts
       and "developerBody" not in fronts, "ContentView: one Group holds a session or BCD's interface, the app's only interface")
 after = body_chrome
-check("if BCDDuoFeatures.active {\n            appChrome(rootContent)" in content
-      and 'NavigationStack {\n                appChrome(rootContent\n                    .navigationTitle("BCD")' in content
-      and content.count("appChrome(rootContent") == 2,
+regular = block(content, "private var regularBody: some View")
+check("if BCDDuoFeatures.active {\n            appChrome(rootContent)" in regular
+      and 'NavigationStack {\n                appChrome(rootContent\n                    .navigationTitle("GLaDiOS")' in regular
+      and ".navigationBarTitleDisplayMode(.inline)" in regular and content.count("appChrome(rootContent") == 2,
       "ContentView: both paths apply the alerts and observers to the root; the original path keeps the order root, navigation title, bar, alerts")
 for what, needle in [
-        ("the restart notice (one game per run)", '.alert("BCD needs a restart", isPresented: Binding(get: { !BCDDuoFeatures.active && library.restartNotice != nil }'),
-        ("auto-tune's result and \"Close BCD\" for the next attempt", ".modifier(AutoTuneAlert())"),
+        ("the restart notice (one game per run)", '.alert("GLaDiOS needs a restart", isPresented: Binding(get: { !BCDDuoFeatures.active && library.restartNotice != nil }'),
+        ("auto-tune's result and \"Close GLaDiOS\" for the next attempt", ".modifier(AutoTuneAlert())"),
         ("the Enable JIT notice (JIT on without a debugger)", '.alert("Enable JIT", isPresented: Binding(get: { !BCDDuoFeatures.active && library.jitNotice != nil }'),
         ("the JIT setup sheet", ".sheet(isPresented: $jitCoordinator.showSetup) { BCDJITSetupSheet(enableJIT: { enableJIT() }) }"),
         ("the Steam Cloud question before a start", '.alert(library.cloudNotice?.title ?? "Steam Cloud"'),
         ("Home Screen links once the library is up", ".onReceive(ShortcutRouter.shared.$pendingExe) { _ in launchPendingShortcut() }")]:
     check(needle in after, f"ContentView: {what} hangs off the Group, so BCD's interface shows it")
+# Duo suppresses the system alert. Its restart question has a separate handoff.
+duo = (APP / "BCDFrontEnd.swift").read_text()
+relay = " ".join(code(store).split())
+restart = block(duo, ".onChange(of: store.restartMessage)")
+check(("library.$restartNotice.compactMap { $0 }.receive(on: DispatchQueue.main).sink { [weak self] message in "
+       "guard BCDDuoFeatures.active else { return } library.restartNotice = nil self?.store.restartMessage = message") in relay
+      and 'cardMenu.confirm(BCDGameQuestion(title: "Close GLaDiOS to restart?", message: message,' in restart
+      and 'confirm: "Close GLaDiOS", destructive: false, defaultCancel: true)) { store.closeForRestart?() }' in restart,
+      "Duo forwards the restart notice to its own question with Cancel as the default")
 for button in ('Button("Sync first")', 'Button("Try again")', 'Button("Choose saves")', 'Button("Play anyway")'):
     check(button in after, f"the Steam Cloud question offers {button[8:-2]}")
 
@@ -183,9 +193,14 @@ for notice in ("library.current", "library.error", "library.restartNotice", "lib
 check("live.sheet = .details(entry)" in block(front, ".onChange(of: library.showDetail)"),
       "\"Choose saves\" opens the game's page over BCD's interface")
 wait = block(front, "@ViewBuilder private var cloudWaitNote: some View")
-check(".overlay(alignment: .bottom) { cloudWaitNote }" in front and "steam.cloudWaitingFor" in wait
-      and "Steam Cloud before it starts" in wait and "ProgressView" not in wait and "repeatForever" not in wait,
-      "a start waiting for its Steam Cloud saves says so, with nothing animating")
+settle = block(steam, "func settleCloud(_ appID: Int)")
+check(".overlay(alignment: .bottom) { cloudWaitNote }" in front and "if let appID = steam.cloudWaitingFor" in wait
+      and "steam.game(appID)?.catalogName" in wait and "BCDSteamNames.title(appID," in wait
+      and r'Text("正在同步《\(name)》的 Steam 云存档，完成后将启动游戏…")' in wait
+      and "cloudWaitingFor = appID" in settle and "defer { cloudWaitingFor = nil }" in settle
+      and "await syncCloud(appID)" in settle and ".allowsHitTesting(false)" in wait
+      and "ProgressView" not in wait and "repeatForever" not in wait,
+      "a start waiting for Steam Cloud names the game in a static, non-interactive note until sync ends")
 # Wave 3: the shell's Send Log sheet (with Share logs beside it) is deleted; the messages that say to export the diagnostic
 # log point to Settings › Logs, whose export shares the same logs, and the in-game menu shares them too.
 check("shareLogs" not in front and "LogStore.shared.exportableLogs" in (APP / "BCDSettingsLive.swift").read_text()
@@ -199,9 +214,31 @@ check("SteamOwnedLibrary.shared.start()" in appeared and "SteamDownloadBackgroun
 permitted = info.get("BGTaskSchedulerPermittedIdentifiers", [])
 check("$(PRODUCT_BUNDLE_IDENTIFIER).download.*" in permitted and "$(PRODUCT_BUNDLE_IDENTIFIER).pairing.*" in permitted,
       "Info.plist permits the download and pairing continued-processing tasks", str(permitted))
-check("BGContinuedProcessingTaskRequest(identifier: identifier, title: \"Downloading \\(currentName)\"" in background
-      and 'subtitle: "From Steam, in BCD")' in background and 'notify("\\(name) is ready"' in background,
-      "a Steam download goes on in the background (iOS 26+), shown and announced in BCD's words")
+started = code(block(background, "func downloadStarted("))
+submit = code(block(background, "private func submitContinued()"))
+attached = code(block(background, "private func attach(_ task: BGContinuedProcessingTask)"))
+progress = code(block(background, "func progress("))
+ended = code(block(background, "func downloadEnded("))
+check("if #available(iOS 26.0, *), Self.continuedEnabled { submitContinued() }" in started
+      and "if isBackground { beginGrace() }" in started
+      and 'SteamSignIn.flag("MADEIRA_BACKGROUND_DOWNLOADS", default: true)' in background
+      and r'BGContinuedProcessingTaskRequest(identifier: identifier, title: "正在下载 \(currentName)",' in submit
+      and 'subtitle: "GLaDiOS · Steam 下载")' in submit and "try BGTaskScheduler.shared.submit(request)" in submit,
+      "Steam requests background progress on iOS 26+ when enabled and keeps the grace fallback")
+check(r'task.updateTitle("正在下载 \(name)", subtitle: "GLaDiOS · Steam 下载")' in started
+      and "task.progress.completedUnitCount = 0" in started and "latestProgress = nil" in started
+      and r'task.updateTitle("正在下载 \(currentName)", subtitle: "GLaDiOS · Steam 下载")' in attached
+      and "if let latestProgress { progress(latestProgress) }" in attached and "latestProgress = progress" in progress
+      and "max(progress.totalBytes, 1)" in progress and "min(progress.doneBytes, progress.totalBytes)" in progress
+      and "self?.library?.resumeAfterBackground()" in block(background, "func attach(_ library: SteamOwnedLibrary)"),
+      "Steam updates the Live Activity on queue handoff, replays progress and resumes on return")
+check("if isBackground { switch outcome {" in " ".join(ended.split())
+      and r'case .completed: notify("\(name) 已就绪", body: "Steam 下载已完成。打开 GLaDiOS 即可开始游戏。")' in ended
+      and r'case .failed(let reason): notify("\(name) 下载失败", body: reason)' in ended and "case .paused: break" in ended
+      and 'SteamSignIn.flag("MADEIRA_DOWNLOAD_NOTIFICATIONS", default: true)' in background
+      and "guard !askedNotifications, Self.notificationsEnabled else { return }" in block(background, "private func requestNotificationPermission()")
+      and "guard Self.notificationsEnabled else { return }" in block(background, "private func notify("),
+      "Steam reports a background success or failure with the game name and respects the notification opt-out")
 
 # ---- 4. the Downloads tab ------------------------------------------------------------------
 controls = block(downloads, "@ViewBuilder private func controls(_ download: BCDDownload) -> some View")
@@ -227,8 +264,12 @@ check("download(appID)" in block(store, "func resumeDownload(_ id: String)")
       and "account.install(appID, library: library)" in block(store, "private func download(_ appID: Int, library: String? = nil)")
       and "SteamOwnedLibrary.shared.cancelInstall(appID, installed:" in block(store, "func cancelDownload(_ id: String)"),
       "the live store resumes, retries and cancels through the classic download sheet's functions")
-check("if #available(iOS 26.0, *) { return BCDDownloadNotes.background(continues: true) }" in downloads
-      and "Keep BCD open" not in downloads, "Downloads: the note on leaving BCD follows the iOS version")
+note = block(downloads, "private static var backgroundNote: String")
+check("Text(Self.backgroundNote)" in block(downloads, "private var roomCard: some View")
+      and "if #available(iOS 26.0, *) { return BCDDownloadNotes.background(continues: true) }" in note
+      and "return BCDDownloadNotes.background(continues: false)" in note
+      and "Keep BCD open" not in downloads and "Keep GLaDiOS open" not in downloads,
+      "Downloads shows the note for the current iOS version")
 
 # ---- 5. links ------------------------------------------------------------------------------
 schemes = [s for t in info.get("CFBundleURLTypes", []) for s in t.get("CFBundleURLSchemes", [])]
@@ -237,8 +278,11 @@ shortcuts = (APP / "SavesAndShortcuts.swift").read_text()
 check('c.scheme = "bcd"' in block(shortcuts, "static func link(for windowsPath: String) -> String"),
       "Home Screen links are bcd://play links")
 app = (APP / "MadeiraApp.swift").read_text()
-check(".onOpenURL { url in if !JITNetworkShortcut.shared.handle(url) { ShortcutRouter.shared.handle(url) } }" in app,
-      "links reach the JIT shortcut's callback first, then Home Screen shortcuts")
+open_url = " ".join(code(block(app, ".onOpenURL { url in")).split())
+check(open_url == (".onOpenURL { url in if url.isFileURL { DeckFileInbox.shared.receive(url); return } "
+                   "if !DeckJITNetwork.shared.handle(url), !JITNetworkShortcut.shared.handle(url) "
+                   "{ ShortcutRouter.shared.handle(url) } }"),
+      "files go to the inbox, both JIT handlers get first refusal before Home Screen shortcuts")
 net = (APP / "JITNetwork.swift").read_text()
 check(all(f'"bcd://jit-network/{w}"' in net for w in ("success", "error", "cancel")),
       "the JIT shortcut comes back through bcd://jit-network")
@@ -268,11 +312,28 @@ ROUTED = {
     ("AutoTune.swift", "# madeira-bcd auto-tune"): "bcd-file-names (# BCD auto-tune there)",
     ("MadeiraConfig.swift", "# madeira-bcd: the game's own file"): "bcd-file-names (# BCD: there)",
 }
+# These two attributions name the original work. Match only the precise credit
+# row inside its own view, never the same text copied into an alert or a button.
+CREDIT_ROWS = {
+    "BCDSettingsLive.swift": ("struct BCDAboutCreditsLive: View {",
+        'row(MadeiraCredit(name: "Nick", handle: "125hz", role: "32-bit game support, the game library and Madeira Dock (GLaDiOS Dock in this app)"))'),
+    "Library.swift": ("struct BCDCredit: View {", 'Text("基于 Will Faust 和其他贡献者开发的 Madeira，详见下方。")'),
+}
 found, unrouted = [], []
 for f in sorted(APP.rglob("*.swift")):
     if f.name.endswith(".generated.swift"):
         continue
-    for line, lit in literals(f.read_text()):
+    source = f.read_text()
+    credit_line = None
+    if f.parent == APP and f.name in CREDIT_ROWS:
+        header, row = CREDIT_ROWS[f.name]
+        if header in source:
+            view = block(source, header)
+            first = source.count("\n", 0, source.index(header)) + 1
+            credit_line = next((i for i, text in enumerate(view.splitlines(), first) if text.strip() == row), None)
+    for line, lit in literals(source):
+        if line == credit_line:
+            continue
         if "(?" in lit:          # a pattern, never shown
             continue
         product = brand._WORD.search(lit) and not any(k in lit for k in brand._KEEP)
@@ -288,7 +349,8 @@ names = {"app": info.get("CFBundleDisplayName"), "app bundle name": info.get("CF
          "local network": info.get("NSLocalNetworkUsageDescription")}
 for ext in ("MadeiraJITHelper", "MadeiraMemoryHost"):
     names[ext] = plistlib.loads((R / "app" / ext / "Info.plist").read_bytes()).get("CFBundleDisplayName")
-check(all(v and "madeira" not in v.lower() for v in names.values()), "display names and usage texts say BCD", str(names))
+check(all(v and "GLaDiOS" in v and "madeira" not in v.lower() for v in names.values()),
+      "display names and local network usage name GLaDiOS", str(names))
 bridge = [lit for _, lit in literals((APP / "WineProcessBridge.m").read_text())]
 check(any("[steam-env] BCD Dock session" in lit for lit in bridge)
       and not any(brand._WORD.search(lit) for lit in bridge),
@@ -312,10 +374,12 @@ expect(BCDDownloadButton(paused: false, failed: true) == .tryAgain && BCDDownloa
 expect(BCDDownloadButton.pause.title == "Pause" && BCDDownloadButton.resume.title == "Resume"
        && BCDDownloadButton.tryAgain.title == "Try again", "the buttons say Pause, Resume and Try again")
 let on = BCDDownloadNotes.background(continues: true), off = BCDDownloadNotes.background(continues: false)
-expect(on.contains("in the background") && on.contains("Live Activity") && on.contains("reopen BCD to resume"),
-       "iOS 26+: a download goes on in the background")
-expect(off.contains("pauses") && off.contains("picks up again") && !off.contains("in the background"),
-       "before iOS 26: a download pauses after BCD leaves, and picks up again")
+expect(on.contains("When iOS keeps a download running in the background") && on.contains("Live Activity")
+       && on.contains("If it pauses, reopen GLaDiOS to resume."),
+       "iOS 26+: background progress depends on iOS, with recovery instructions if it pauses")
+expect(off.contains("If you leave GLaDiOS") && off.contains("pauses") && off.contains("picks up again")
+       && !off.contains("in the background") && !off.contains("Live Activity"),
+       "before iOS 26: the note explains pause and return without promising a Live Activity")
 expect(on.contains("while a game runs") && off.contains("while a game runs"), "either way, downloads wait while a game runs")
 exit(failed == 0 ? 0 : 1)
 '''
