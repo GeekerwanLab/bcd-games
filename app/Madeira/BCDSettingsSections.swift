@@ -1016,7 +1016,7 @@ extension BCDStorageBackend {
 
 /// SwiftUI can clear the sheet binding before dismissal. The activity keeps
 /// its own archive alive and releases it once, even if the name is reused.
-@MainActor private final class BCDBackupShare: Identifiable {
+@MainActor final class BCDBackupShare: Identifiable {
     let url: URL
     private var discard: (@MainActor @Sendable () -> Void)?
 

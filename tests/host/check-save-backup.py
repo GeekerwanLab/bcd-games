@@ -3,6 +3,7 @@
 # Copyright (c) 2026 GeekerwanLab
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
 # Modified 2026-12-28 for GLaDiOS to exercise the Settings share lifecycle.
+# Modified 2026-12-28 for GLaDiOS to exercise game options and report sharing.
 """Exercise the whole-drive save backup on a synthetic drive on macOS."""
 import argparse
 import os
@@ -46,7 +47,7 @@ def settings():
     leave = span(group, '.onDisappear {', '}').split('{', 1)[1]
     state = span(page, '    @State private var backup:', '    @State private var choosingBackup')
     return (page[:page.index('import SwiftUI')] + live[:live.index('import SwiftUI')]
-            + span(page, '@MainActor private final class BCDBackupShare:', 'struct BCDStorageSettings<')
+            + span(page, '@MainActor final class BCDBackupShare:', 'struct BCDStorageSettings<')
             + span(page, 'struct BCDShareSheet:', '// MARK: - Updates')
             + '@MainActor private struct SettingsHost {\n'
             + state.replace('@State private ', '@State ')
@@ -58,9 +59,33 @@ def settings():
             + span(live, 'func discardBackup(_ url:', '    func restoreSaves') + '}\n')
 
 
+def game_options():
+    # Keep both share routes and the real async model. The host supplies the
+    # backend and can change the visible page before a backup returns.
+    page = (here.parents[1] / "app/Madeira/BCDGamePage.swift").read_text()
+    state = span(page, '    @State private var sharing:', '    @State private var importKind')
+    hooks = span(page, '.onChange(of: page) { _, _ in backupRequest', '.fileImporter(isPresented: $importing')
+    move = span(hooks, '_, _ in ', '}').split(' in ', 1)[1]
+    leave = span(hooks, '.onDisappear {', '}').split('{', 1)[1]
+    dismiss = span(hooks, 'onDismiss: ', ') { share in').split(': ', 1)[1]
+    sheet = span(hooks, 'switch share.item {', '\n        }')
+    report = span(page, 'if let text = model.backend?.tuningReport(for: game)', '\n')
+    return (page[:page.index('import SwiftUI')] + page[page.index('private struct BCDGameShare:'):]
+            + '\n@MainActor private extension GameModel {\n'
+            + span(page, '    func backUpSaves() async -> URL?', '    private func work(_ row:') + '}\n'
+            + '@MainActor private struct GameHost {\n'
+            + '    let model = GameModel()\n    let game = Game()\n' + state.replace('@State private ', '@State ')
+            + span(page, '    private func backUp() {', '    /// The main list')
+            + '    func move() { ' + move + '}\n    func leave() {' + leave + '}\n'
+            + '    func report() { ' + report + ' }\n'
+            + '    func dismissal() -> () -> Void { ' + dismiss + ' }\n'
+            + '    func sheet(_ share: BCDGameShare) -> any UIViewControllerRepresentable {\n'
+            + sheet + '\n    }\n}\n')
+
+
 with tempfile.TemporaryDirectory(prefix="save-backup-") as work:
     main = Path(work) / "main.swift"
-    main.write_text((here / "save_backup_checks.swift").read_text() + "\n" + backup + "\n" + settings())
+    main.write_text((here / "save_backup_checks.swift").read_text() + "\n" + backup + "\n" + settings() + game_options())
     exe = Path(work) / "check"
     subprocess.run([swiftc, "-O", "-j", "1", "-num-threads", "1", "-whole-module-optimization",
                     "-swift-version", "5", main, "-o", exe], check=True)

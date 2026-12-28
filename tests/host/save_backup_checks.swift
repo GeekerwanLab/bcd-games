@@ -3,6 +3,7 @@
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
 // Modified 2026-12-27 for GLaDiOS to check empty exports and the ZIP64 entry count marker.
 // Modified 2026-12-28 for GLaDiOS to check Settings save sharing and cleanup.
+// Modified 2026-12-28 for GLaDiOS to check archives delivered after leaving game options.
 // Run with python3 tests/host/check-save-backup.py --require-swift
 
 import Foundation
@@ -66,6 +67,9 @@ print("PASS: simultaneous exports and independent share cleanup")
 
 try await checkSharing()
 print("PASS: Settings share, cancel, teardown, late delivery and URL reuse")
+
+try await checkGameSharing()
+print("PASS: game options, late backup, sheet teardown, URL reuse and text report")
 
 let prior = try SaveBackup.backup()
 check(prior.url.lastPathComponent == "GLaDiOS-saves-2026-12-27_12-34.zip", "minute stamp")
@@ -242,6 +246,11 @@ print("PASS: ZIP64 count marker, last save retained and extra entry rejected")
 }
 @MainActor final class UIActivityViewController {
     let items: [URL]
+    var text: String?
+    init(activityItems: [Any], applicationActivities: [Any]?) {
+        items = activityItems.compactMap { $0 as? URL }
+        text = activityItems.first as? String
+    }
     var completionWithItemsHandler: ((String?, Bool, [Any]?, Error?) -> Void)?
     init(activityItems: [URL], applicationActivities: [Any]?) { items = activityItems }
 }
@@ -342,4 +351,97 @@ print("PASS: ZIP64 count marker, last save retained and extra entry rejected")
     page.backup?.finish()
     check(try fm.contentsOfDirectory(atPath: output.path).isEmpty, "no ZIP left after sharing")
     check(try Data(contentsOf: file(first)) == Data(first.utf8), "original save preserved")
+}
+
+private struct Game { var id = 1 }
+
+@MainActor private final class GameWorker {
+    var deliver: (() -> URL?)?
+    func backUpSaves() async throws -> (file: URL, summary: String) {
+        guard let url = deliver?() else { throw CancellationError() }
+        return (url, "OK")
+    }
+    func tuningReport(for game: Game) -> String? { file(first).path }
+}
+
+@MainActor private final class GameModel {
+    let backend: GameWorker? = GameWorker()
+    var game: Game? = Game()
+    var settingsShown = true
+    var messages = [String: String]()
+    var busy = Set<String>()
+    var jobs = [Task<Void, Never>]()
+}
+
+@MainActor private extension GameHost {
+    // Retain the job handle so the test can await delivery without sleeps.
+    func Task(_ action: @escaping @MainActor () async -> Void) {
+        model.jobs.append(_Concurrency.Task { await action() })
+    }
+
+    func deliver(_ url: URL?, during: @escaping () -> Void = {}) async {
+        model.backend?.deliver = { during(); return url }
+        backUp()
+        backUp()
+        check(model.jobs.count == 1, "one packing job for two taps")
+        await model.jobs.removeFirst().value
+        model.backend?.deliver = nil
+        check(backupRequest == nil && model.busy.isEmpty, "request released")
+    }
+}
+
+@MainActor private func checkGameSharing() async throws {
+    for event in ["move", "leave", "close", "missing", "import", "report"] {
+        let page = GameHost()
+        let url = try SaveBackup.backup().url
+        await page.deliver(url) {
+            switch event {
+            case "move": page.move()
+            case "leave": page.leave()
+            case "close": page.model.settingsShown = false
+            case "missing": page.model.game = nil
+            case "import": page.importing = true
+            default: page.report()
+            }
+        }
+        check(!fm.fileExists(atPath: url.path), "discard late result after " + event)
+        if event == "report" {
+            let report = page.sheet(page.sharing!) as! BCDGameShareSheet
+            let controller = report.makeUIViewController(context: ())
+            check(controller.text == file(first).path && controller.completionWithItemsHandler == nil,
+                  "a report is always plain text, even if it names a real file")
+            let dismiss = page.dismissal()
+            page.sharing = nil
+            dismiss()
+            check(try Data(contentsOf: file(first)) == Data(first.utf8), "report cannot remove a save")
+        } else {
+            check(page.sharing == nil, "no presentation after " + event)
+        }
+    }
+
+    let page = GameHost()
+    await page.deliver(nil)
+    check(page.sharing == nil, "failed backup does not share")
+    let url = try SaveBackup.backup().url
+    await page.deliver(url)
+    let dismiss = page.dismissal()
+    let sheet = page.sheet(page.sharing!) as! BCDShareSheet
+    let controller = sheet.makeUIViewController(context: ())
+    let owner = sheet.makeCoordinator()
+    page.sharing = nil
+    check(controller.items == [url] && owner != nil, "share only this game export")
+    check(try SaveZipReader(url: url).entries.count == 3, "archive readable until dismissal")
+    BCDShareSheet.dismantleUIViewController(controller, coordinator: owner)
+    check(!fm.fileExists(atPath: url.path), "swipe without UIKit completion")
+
+    let next = try SaveBackup.backup().url
+    check(next == url, "minute name reused")
+    await page.deliver(next)
+    dismiss()
+    BCDShareSheet.dismantleUIViewController(controller, coordinator: owner)
+    check(try SaveZipReader(url: next).entries.count == 3, "old teardown cannot delete a new share")
+    let close = page.dismissal()
+    page.sharing = nil
+    close()
+    check(!fm.fileExists(atPath: next.path), "dismissal also releases the export")
 }

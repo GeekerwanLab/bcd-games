@@ -12,6 +12,7 @@
 // Modified 2026-12-27 for GLaDiOS: localize the launch check status and note separately.
 // Modified 2026-12-27 for GLaDiOS to report save omissions for both size and file count limits.
 // Modified 2026-12-28 for GLaDiOS. Bind the Stop question to the download that prompted it.
+// Modified 2026-12-28 for GLaDiOS. Release temporary save exports when Options leaves or sharing ends.
 
 // Modified 2026-12-27 for GLaDiOS. Offer only available save sources for a conflict.
 // Modified 2026-12-27 for GLaDiOS. Keep a pending decision tied to the comparison shown in Options.
@@ -2224,8 +2225,7 @@ private struct BCDGameOptionsList: View {
     var openMods: () -> Void = {}
     @EnvironmentObject private var focus: BCDFocus
     @State private var sharing: BCDGameShare?
-    /// A saves backup handed to the share sheet: a copy, removed once the sheet closes.
-    @State private var shared: URL?
+    @State private var backupRequest: UUID?
     /// Files is open: for a saves backup to restore, or for a cover picture.
     @State private var importing = false
     @State private var importKind = ImportKind.saves
@@ -2250,11 +2250,17 @@ private struct BCDGameOptionsList: View {
         }
         .accessibilityHidden(model.pending != nil || model.chooser != nil)
         .accessibilityAddTraits(.isModal)
-        .sheet(item: $sharing, onDismiss: {
-            if let file = shared { try? FileManager.default.removeItem(at: file) }
-            shared = nil
+        .onChange(of: page) { _, _ in backupRequest = nil }
+        .onDisappear { backupRequest = nil }
+        .sheet(item: $sharing, onDismiss: { [sharing] in
+            if case .backup(let archive) = sharing?.item { archive.finish() }
         }) { share in
-            BCDGameShareSheet(items: [share.item])
+            switch share.item {
+            case .backup(let archive):
+                BCDShareSheet(items: [archive.url]) { archive.finish() }
+            case .report(let text):
+                BCDGameShareSheet(items: [text])
+            }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: importKind == .saves ? [.zip] : [.image]) { result in
             guard case .success(let file) = result else { return }
@@ -2424,10 +2430,17 @@ private struct BCDGameOptionsList: View {
     }
 
     private func backUp() {
+        guard backupRequest == nil, sharing == nil, model.settingsShown else { return }
+        let request = UUID()
+        backupRequest = request
         Task {
-            guard let file = await model.backUpSaves() else { return }
-            shared = file
-            sharing = BCDGameShare(item: file)
+            defer { if backupRequest == request { backupRequest = nil } }
+            guard backupRequest == request, let file = await model.backUpSaves() else { return }
+            // Packing can finish after the user left this page or opened Files.
+            let archive = BCDBackupShare(url: file) { try? FileManager.default.removeItem(at: $0) }
+            guard backupRequest == request, model.settingsShown, model.game?.id == game.id,
+                  sharing == nil, !importing else { return archive.finish() }
+            sharing = BCDGameShare(backup: archive)
         }
     }
 
@@ -3295,11 +3308,19 @@ private struct BCDGameStoreSearchPage: View {
 }
 
 private struct BCDGameShare: Identifiable {
-    let item: Any
+    enum Item {
+        case backup(BCDBackupShare)
+        case report(String)
+    }
+
+    let item: Item
     let id = UUID()
+
+    init(item: String) { self.item = .report(item) }
+    init(backup: BCDBackupShare) { item = .backup(backup) }
 }
 
-/// The system's share sheet: a saves backup, auto-tune's report.
+/// Auto-tune shares plain text and owns no temporary files.
 private struct BCDGameShareSheet: UIViewControllerRepresentable {
     let items: [Any]
     func makeUIViewController(context: Context) -> UIActivityViewController {
