@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Modified 2026-12-28 for GLaDiOS. Keep the last-played value and its title in the same language.
 import SwiftUI
 
 /// Keep the engine's confirmation, DLC, backup, install and cloud semantics.
 /// This surface contains no separate "fast" entry bypassing those checks.
 struct DeckDetails: View {
+    @Environment(\.locale) private var locale
     typealias Choice = BCDGamePagePlan.Choice
     let game: BCDGame
     @ObservedObject var model: BCDGamePageModel
@@ -581,15 +583,17 @@ struct DeckDetails: View {
         .background(DeckInk.inset.opacity(0.62),in:RoundedRectangle(cornerRadius:15))
     }
     private func factRow(_ fact:BCDGameFact,link:Bool) -> some View {
-        let title = DeckFactText.title(fact.label)
+        let dates = DeckHistoryDates(locale: locale)
+        let title = fact.label == "Last played" ? dates.deckText("上次游玩", "Last played") : DeckFactText.title(fact.label)
         let value = DeckFactText.value(fact.value, for:fact.label)
         return HStack(alignment:.firstTextBaseline,spacing:9) {
             Text(verbatim:title).foregroundStyle(DeckInk.muted).fixedSize()
             Spacer(minLength:4)
             if fact.label=="Play time" {
                 Text(verbatim:DeckInk.time(max(game.minutesPlayed,model.details.minutesPlayed ?? 0)))
-            } else if fact.label=="Last played",let date=game.lastPlayed ?? model.details.lastPlayed {
-                Text(verbatim:DeckInk.since(date))
+            } else if fact.label=="Last played" {
+                let last = game.lastPlayed ?? model.details.lastPlayed
+                Text(verbatim: last.map { dates.since($0) } ?? dates.deckText("尚未游玩", "Not yet"))
             } else if fact.label=="Program" {
                 Text(verbatim:value).lineLimit(2).truncationMode(.middle)
             } else {

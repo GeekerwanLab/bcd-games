@@ -3,6 +3,7 @@
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Modified 2026-12-27 for GLaDiOS: follow the store protocol and the fork's source messages and dates.
 // Modified 2026-12-28 for GLaDiOS: verify DLC counts even when download sizes are unknown.
+// Modified 2026-12-28 for GLaDiOS. Compare both interface languages with the host clock.
 // BCD's game page: its rules, compiled on the host by tests/host/check-bcd-game-page.py with
 // app/Madeira/BCDStore.swift and the rules part of app/Madeira/BCDGamePage.swift, then run.
 // Modified 2026-12-28 for GLaDiOS. Cover stale, replaced and changing downloads in Stop confirmations.
@@ -178,6 +179,49 @@ func dateChecks() {
           BCDFormat.fullDate(Date(timeIntervalSinceReferenceDate: .infinity)) == "1970年1月1日"
           && BCDFormat.logClock(Date(timeIntervalSinceReferenceDate: .nan)) == "00:00:00.000"
           && !BCDFormat.dateTime(.distantPast).isEmpty && !BCDFormat.dateTime(.distantFuture).isEmpty)
+    // SwiftUI may display a different zone from the file history. The last fraction
+    // of a second still belongs to its minute, including leap days and DST changes.
+    let edges = [1709164800.0, 1709251200, 1710064800, 1730624400, 1735689600]
+    let samples = edges.flatMap { [$0 - 0.0004, $0] } + (0..<24).map { 1709165220 + Double($0) * 3600 }
+    for id in ["zh-Hans", "zh_CN", "zh-Hans-US", "zh-CN-u-hc-h12", "zh-Hans-US-u-hc-h23",
+               "zh_MY", "zh-MY-u-hc-h23", "zh-Hans-MY", "zh-Hans-MY-u-hc-h23", "zh_MO", "zh-Hans-MO",
+               "zh-Hans-ID", "zh-Hans-GB", "en", "en_ID", "en-ID-u-hc-h12", "en_US", "en-US-u-hc-h23",
+               "en_GB", "en-GB-u-hc-h12", "en_AU", "en_CA"] {
+        let locale = Locale(identifier: id)
+        let labels = DeckHistoryDates(locale: locale)
+        let calendar = Calendar(identifier: .gregorian)
+        let record = Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale, calendar: calendar)
+        let last = Date.FormatStyle(locale: locale, calendar: calendar).year().month().day()
+        let clock = DateFormatter()
+        clock.locale = locale
+        clock.timeStyle = .short
+        var differences: [String] = []
+        for seconds in samples {
+            let date = Date(timeIntervalSince1970: seconds)
+            if labels.record(date) != date.formatted(record) { differences.append("record \(seconds)") }
+            if labels.since(date, now: date.addingTimeInterval(30 * 86400)) != date.formatted(last) {
+                differences.append("last played \(seconds)")
+            }
+            for displayZone in [zone, .gmt] {
+                clock.timeZone = displayZone
+                let expected = clock.string(from: Date(timeIntervalSince1970: seconds.rounded(.down)))
+                if labels.finished(date, in: displayZone) != expected { differences.append("finished \(displayZone) \(seconds)") }
+            }
+        }
+        for (seconds, zh, en) in [(-1.0, "刚刚", "Just now"), (59, "刚刚", "Just now"), (60, "1 分钟前", "1 min ago"),
+                                  (3600, "1 小时前", "1 hr ago"), (86400, "1 天前", "1 d ago"), (2591999.9, "29 天前", "29 d ago")] {
+            if labels.since(nowDate, now: nowDate.addingTimeInterval(seconds)) != (id.hasPrefix("zh") ? zh : en) {
+                differences.append("relative \(seconds)")
+            }
+        }
+        for value in [Double.nan, .infinity, -.infinity, 1e13, -1e13, 1e14, -1e14] {
+            let invalid = Date(timeIntervalSince1970: value)
+            if labels.since(invalid) != "—" || labels.record(invalid) != "—" || labels.finished(invalid, in: zone) != "—" {
+                differences.append("invalid \(value)")
+            }
+        }
+        check("history labels in \(zone.identifier) for \(id)", differences.isEmpty, differences.prefix(5))
+    }
     if verifyFresh {
         check("dates in \(zone.identifier): reused references equal fresh formatters for \(referenceComparisons) calls",
               referenceComparisons == 61_123 && referenceMismatches.isEmpty, referenceMismatches.prefix(5))

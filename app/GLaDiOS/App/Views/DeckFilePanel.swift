@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Modified 2026-12-28 for GLaDiOS. Show file history in local time without creating a date formatter.
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -425,6 +426,7 @@ struct DeckFilePanel: View {
 }
 
 private struct DeckFileHistory: View {
+    @Environment(\.locale) private var locale
     let plan: DeckFilePlan
     let forget: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -435,7 +437,8 @@ private struct DeckFileHistory: View {
             List {
                 Section {
                     LabeledContent("上次操作", value: plan.record.title)
-                    LabeledContent("时间", value: plan.record.created.formatted(date: .abbreviated, time: .shortened))
+                    let dates = DeckHistoryDates(locale: locale)
+                    LabeledContent(dates.deckText("时间", "Time"), value: dates.record(plan.record.created))
                     LabeledContent("备份原件大小", value: DeckFileModel.size(plan.savedBytes))
                     Button(plan.discarding ? "继续清理备份" : "保留当前文件并清理备份", role: .destructive) {
                         confirming = true

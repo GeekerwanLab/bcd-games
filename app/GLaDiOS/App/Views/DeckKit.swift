@@ -1,3 +1,4 @@
+// Modified 2026-12-28 for GLaDiOS. Build localized history labels from the store's calendar numbers.
 import SwiftUI
 
 /// The grid and title band follow the actual window. Stage Manager and split
@@ -49,18 +50,84 @@ enum DeckInk {
     static let spring = Animation.spring(response: 0.33, dampingFraction: 0.87)
     static let quick = Animation.spring(response: 0.24, dampingFraction: 0.88)
     static let backdrop = LinearGradient(colors: [top, base], startPoint: .top, endPoint: .bottom)
-    static func since(_ date: Date) -> String {
-        let secs = Int(max(0,-date.timeIntervalSinceNow))
-        if secs < 60 { return "刚刚" }
-        if secs < 3600 { return "\(secs / 60) 分钟前" }
-        if secs < 86400 { return "\(secs / 3600) 小时前" }
-        if secs < 86400 * 30 { return "\(secs / 86400) 天前" }
-        return date.formatted(.dateTime.year().month().day().locale(Locale(identifier:"zh_CN")))
-    }
     static func time(_ minutes: Int) -> String {
         guard minutes >= 60 else { return "\(max(0,minutes)) 分钟" }
         let tenth = (minutes % 60) / 6
         return "\(minutes/60)" + (tenth == 0 ? "" : ".\(tenth)") + " 小时"
+    }
+}
+
+/// These labels use the interface locale. Truncate first, since civil() rounds
+/// to the nearest millisecond for log stamps and could otherwise cross midnight.
+struct DeckHistoryDates {
+    let locale: Locale
+    private static let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    private var chinese: Bool { locale.language.languageCode == "zh" }
+    func deckText(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+
+    private func valid(_ date: Date) -> Bool {
+        let stamp = date.timeIntervalSince1970
+        return stamp.isFinite && abs(stamp) < 1e13
+    }
+
+    func since(_ date: Date, now: Date = Date()) -> String {
+        guard valid(date), valid(now) else { return "—" }
+        let elapsed = max(0, now.timeIntervalSince(date))
+        guard elapsed < 86400 * 30 else { return record(date, includeTime: false) }
+        let secs = Int(elapsed)
+        if secs < 60 { return deckText("刚刚", "Just now") }
+        if secs < 3600 { return deckText("\(secs / 60) 分钟前", "\(secs / 60) min ago") }
+        if secs < 86400 { return deckText("\(secs / 3600) 小时前", "\(secs / 3600) hr ago") }
+        return deckText("\(secs / 86400) 天前", "\(secs / 86400) d ago")
+    }
+
+    func record(_ date: Date, includeTime: Bool = true) -> String {
+        guard valid(date) else { return "—" }
+        let instant = Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.rounded(.down))
+        let c = BCDFormat.civil(instant)
+        let suffix = includeTime ? (chinese ? " " : " at ") + clock(c) : ""
+        if chinese { return BCDFormat.fullDate(instant) + suffix }
+        let month = Self.months[c.month - 1]
+        if locale.language.parent?.region != nil || locale.region?.identifier == "001" {
+            return "\(c.day) \(month) \(c.year)" + suffix
+        }
+        return "\(month) \(c.day), \(c.year)" + suffix
+    }
+
+    func finished(_ date: Date, in zone: TimeZone) -> String {
+        guard valid(date) else { return "—" }
+        let instant = Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.rounded(.down))
+        let local = instant.addingTimeInterval(Double(zone.secondsFromGMT(for: instant)))
+        guard valid(local) else { return "—" }
+        return clock(BCDFormat.civil(local, utc: true), completion: true)
+    }
+
+    private func clock(_ c: BCDFormat.Civil, completion: Bool = false) -> String {
+        let region = locale.region?.identifier
+        let separator = !chinese && region == "ID" ? "." : ":"
+        let tail = separator + (c.minute < 10 ? "0" : "") + String(c.minute)
+        let cycle = locale.hourCycle
+        guard cycle == .oneToTwelve || cycle == .zeroToEleven else {
+            let h = c.hour == 0 && cycle == .oneToTwentyFour ? 24 : c.hour
+            let pad = chinese ? locale.language.script == "Hant" || region == "MO" || region == "SG" ||
+                (region == "MY" && Locale.Components(identifier: locale.identifier).languageComponents.script != nil)
+                : Locale(identifier: locale.language.maximalIdentifier).hourCycle == .oneToTwelve
+            return ((pad || completion) && h < 10 ? "0" : "") + String(h) + tail
+        }
+        let h = cycle == .oneToTwelve && c.hour % 12 == 0 ? 12 : c.hour % 12
+        let time = String(h) + tail
+        let period = c.hour < 12 ? "AM" : "PM"
+        let english = time + "\u{202F}" + (region == "GB" || region == "AU" ? period.lowercased() : period)
+        if region == "HK" { return deckText((c.hour < 12 ? "上午" : "下午") + time, english) }
+        switch c.hour {
+        case 0..<5: return deckText("凌晨" + time, english)
+        case 5..<8: return deckText((locale.language.script == "Hant" && region != "MO" ? "清晨" : "早上") + time, english)
+        case 8..<12: return deckText("上午" + time, english)
+        case 12: return deckText("中午" + time, english)
+        case 13..<19: return deckText("下午" + time, english)
+        default: return deckText("晚上" + time, english)
+        }
     }
 }
 

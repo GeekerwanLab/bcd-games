@@ -1,3 +1,4 @@
+// Modified 2026-12-28 for GLaDiOS. Respect the completion row's display zone and interface locale.
 import SwiftUI
 
 private extension Array where Element == BCDDownload {
@@ -30,6 +31,8 @@ struct DeckDownloadShortcut: View {
 }
 
 struct DeckTransfers: View {
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
     @EnvironmentObject private var store: BCDStore
     @EnvironmentObject private var focus: BCDFocus
     @Environment(DeckNavigation.self) private var nav
@@ -64,14 +67,15 @@ struct DeckTransfers: View {
                         }.padding(.vertical,m.compact ? 6 : 23)
                     }
                     if !store.finishedToday.isEmpty {
-                        DeckHeading(text:"今天完成",count:store.finishedToday.count)
+                        let dates = DeckHistoryDates(locale: locale)
+                        DeckHeading(text:dates.deckText("今天完成", "Completed Today"),count:store.finishedToday.count)
                         ForEach(store.finishedToday) { job in
                             HStack {
                                 Image(systemName:"checkmark.circle.fill").foregroundStyle(DeckInk.green)
                                 Text(verbatim:job.title).lineLimit(1)
                                 Spacer()
                                 Text(verbatim:BCDFormat.bytes(job.bytes)).foregroundStyle(DeckInk.muted)
-                                Text(job.finished,style:.time).foregroundStyle(DeckInk.muted)
+                                Text(verbatim:dates.finished(job.finished, in:timeZone)).foregroundStyle(DeckInk.muted)
                             }.font(.subheadline)
                         }
                     }

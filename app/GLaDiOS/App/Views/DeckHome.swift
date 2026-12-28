@@ -1,3 +1,4 @@
+// Modified 2026-12-28 for GLaDiOS. Use the interface locale for the last-played summary.
 import SwiftUI
 
 struct DeckHome: View {
@@ -65,6 +66,7 @@ struct DeckHome: View {
 /// Cards and artwork have independent lifetimes. A transfer update changes
 /// its badge without replacing the hero or restarting its image task.
 private struct DeckHero: View {
+    @Environment(\.locale) private var locale
     let item: DeckItem
     @Environment(DeckNavigation.self) private var nav
     @Environment(DeckHub.self) private var hub
@@ -181,7 +183,8 @@ private struct DeckHero: View {
                 Label(DeckInk.time(game.minutesPlayed),systemImage:"clock")
             }
             if let last = game.lastPlayed {
-                Text(verbatim: "上次游玩 " + DeckInk.since(last))
+                let dates = DeckHistoryDates(locale: locale)
+                Text(verbatim: dates.deckText("上次游玩 ", "Last played ") + dates.since(last))
             } else if let size=game.size,size>0 {
                 Label(BCDFormat.bytes(size),systemImage:"internaldrive")
             } else if game.minutesPlayed==0 {
