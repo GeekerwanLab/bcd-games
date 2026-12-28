@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-28 for GLaDiOS. Check the integrated tool poll, exit reports and display copy.
 """The end of a session whose program quit on a thread other than the boot thread, on the host (round 577).
 
 GTA IV (2026-10-21, build 576, log gta4-freeze): the game's thread 00b8 died of an uncaught C++ exception and
@@ -130,7 +131,7 @@ func require(_ condition: @autoclosure () -> Bool, _ label: String) {
         require(X.fixedProgramMiB(inTail: hog) == 452 && X.windowMB(inTail: hog) == 448, "Hogwarts Legacy (GBQRKH): a 452 MB program, a 448 MB window")
         require(X.windowTooSmall(programMiB: 452, windowMB: 448) == "The game quit with Windows error 0xC0000018 (conflicting addresses). The "
                 + "game's program is 452 MB and needs that much room at its fixed address, but its settings keep 448 MB for it. Set exe-window-mb "
-                + "to 512 in the game's settings, or tap Reset to Recommended after updating BCD.", "...and the words say so, with 512")
+                + "to 512 in the game's settings, or tap Reset to Recommended after updating GLaDiOS.", "...and the words say so, with 512")
         require(X.windowTooSmall(programMiB: 419, windowMB: 128)?.contains("Set exe-window-mb to 448") == true, "Dead Space (2023): 448")
         require(X.windowTooSmall(programMiB: 300, windowMB: 448) == nil, "a program that fits: no such words (the conflict is something else)")
         require(X.fixedProgramMiB(inTail: "ml985: map_image_view size=0x1c3ad000 base=0x180000000 info_base=0x180000000\n") == nil,
@@ -205,7 +206,7 @@ func require(_ condition: @autoclosure () -> Bool, _ label: String) {
         var longLine = H.LogScan()
         longLine.feed(Array((start + "\n" + String(repeating: "x", count: 100_000) + "\nSteamAPI_Init() failed.\n").utf8)); longLine.finish()
         require(longLine.said, "a line far longer than the carry limit does not hide the next one")
-        require(H.text.contains("BCD Dock") && H.text.contains("Start with") && H.text.contains("needs Steam"),
+        require(H.text.contains("GLaDiOS Dock") && H.text.contains("Start with") && H.text.contains("needs Steam"),
                 "the words name the Start with choice and Dock")
         require(!H.text.contains("Katana") && !H.text.contains("Trails") && !H.text.contains("crack"), "no game names")
         exit(failures == 0 ? 0 : 1)
@@ -561,10 +562,18 @@ require('g_session_end_claim = 0' in start_fn and start_fn.index('g_session_end_
         'a session start resets the bookkeeping before it runs')
 for name in ('wine_launched_exit_stuck', 'wine_session_abandon', 'madeira_live_user_processes'):
     require(name in header, '%s is declared for Swift (WineProcessBridge.h)' % name)
-poll = block(library, 'private func poll()')
-require(poll.count('watchProgramEnd()') == 1 and poll.index('if wine_process_is_running() != 0 {') < poll.index('watchProgramEnd()')
-        < poll.index('} else if sawProcess && wineserver_is_running() == 0 { finish() }'),
-        'poll: the watch runs only while the engine still says Windows runs; the end is still finish() on both flags clear')
+poll = ' '.join(block(library, 'private func poll()').split())
+start = 'if wine_process_is_running() != 0 {'
+running = block(poll, start) if start in poll else ''
+# The two call sites are mutually exclusive. A tool can finish between polls.
+watches = ('if let stage = deckTool { pollTool(stage) if stage.last == nil { watchProgramEnd() } } '
+           'else { watchProgramEnd() }')
+require(poll.count('watchProgramEnd()') == 2 and 0 <= running.find('sawProcess = true') < running.find(watches),
+        'poll: watch a running game once, or a running tool only while it has no result')
+stopped = ('else if wineserver_is_running() == 0 { if deckTool?.result() != nil { sawProcess = true } '
+           'if sawProcess { finish() } }')
+require(running and running + ' ' + stopped in poll and poll.count('finish()') == 1,
+        'poll: finish only after both flags clear and a process or a tool result was seen')
 watch = block(library, 'private func watchProgramEnd()')
 require('wine_launched_exit_stuck(&code, &seconds) != 0 else { return }' in watch and 'DockStartScreen.shared.active' in watch
         and 'DispatchQueue.global(qos: .userInitiated).async { wine_session_abandon() }' in watch
@@ -575,13 +584,15 @@ report = block(library, 'private func exitReport() -> String?')
 require('guard !quitRequested, MadeiraConfig.flag("MADEIRA_EXIT_REPORT") else { return nil }' in report and 'SessionEndRules.message(exitCode: code)' in report
         and report.index('wine_crash_exit_status(&status)') < report.index('SessionEndRules.message'),
         'the exit report: a Windows error keeps its own words; a plain code gets the new ones; Quit and MADEIRA_EXIT_REPORT=0 stay silent')
-require('if status == 0xC0000142 || status == 0xC0000018 {' in report and 'return ExitWords.libraryStart(name)' in report
-        and report.index('StikJITHelper.exeWindowWidenFailedMB') < report.index('if status == 0xC0000142 || status == 0xC0000018 {')
-        < report.index('let kind = status == 0xC0000005'),
+require(0 <= report.find('if status == 0xC0000018, let mb = StikJITHelper.exeWindowWidenFailedMB {')
+        < report.find('if status == 0xC0000142 || status == 0xC0000018 {')
+        < report.find('let name = ExitWords.failedLibrary(inTail: tail)') < report.find('return ExitWords.libraryStart(name)')
+        < report.find('ExitWords.windowTooSmall(programMiB: program, windowMB: window)')
+        < report.rfind('return words') < report.find('switch status {') < report.find('case 0xC0000005: kind ='),
         'round 624: 0xC0000142 names the library, 0xC0000018 the program and window, after the widen-failed case and before the plain words')
 fin = block(library, 'private func finish()')
 say = block(library, 'private func sayNoSteam(replacing report: String?, local: Bool = false)')
-require('SteamStartHint.applies(directSteamStart: activeEntry?.startsSteamGameDirectly == true' in fin and 'sawProcess,' in fin
+require('if deckTool == nil, sawProcess, SteamStartHint.applies(directSteamStart: activeEntry?.startsSteamGameDirectly == true' in fin
         and fin.index('SteamStartHint.applies') < fin.index('current = nil; activeEntry = nil'),
         'finish(): the hint is asked only after a session that ran, for a direct Steam start, before the entry is cleared')
 require('let localProgram = activeEntry != nil && activeEntry?.steamAppID == nil && activeEntry?.desktop != true' in fin

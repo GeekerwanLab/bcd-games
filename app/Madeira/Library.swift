@@ -1,3 +1,4 @@
+// Modified 2026-12-28 for GLaDiOS. Keep the window warning in one language for whole-message localization.
 // Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.
 // Portions copyright 2026 alantangok, ft7t8drgwf-wq and Connor Gow: code taken from https://github.com/willfaust/Madeira (pull requests #464, #536 and #551;
 // commits abca30a and facd2cc) under GPL-3.0-or-later and modified for BCD in October and November 2026. See THIRD-PARTY-NOTICES.md.
@@ -2470,7 +2471,7 @@ enum ExitWords {
         let want = (programMiB + 16 + 63) / 64 * 64
         return "The game quit with Windows error 0xC0000018 (conflicting addresses). The game's program is \(programMiB) MB and needs that much "
             + "room at its fixed address, but its settings keep \(windowMB) MB for it. Set exe-window-mb to \(want) in the game's settings, or tap "
-            + "更新 GLaDiOS 后，请选择「恢复推荐设置」。"
+            + "Reset to Recommended after updating GLaDiOS."
     }
 }
 
