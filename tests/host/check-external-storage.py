@@ -6,6 +6,7 @@
 # Copyright 2026 thebcd69 (BCD) for the adaptation.
 # Portions copyright 2026 intraducine and David Brookes: code taken from https://github.com/willfaust/Madeira (pull request #464)
 # under GPL-3.0-or-later and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+# Modified 2026-12-28 for GLaDiOS. Check current launch and download paths and link Mac install metadata.
 """External drives (Settings › Storage › External drives; ExternalDrives.swift and ExternalStorage.swift, from Madeira #464;
 docs/EXTERNAL-STORAGE.md).
 
@@ -78,7 +79,10 @@ check("both files are in the app target's sources",
 check("ExternalStorage.swift keeps Madeira's header (David Brookes)",
       storage.startswith("// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright 2026 David Brookes\n"))
 check("ExternalDrives.swift credits #464's authors and #501's",
-      drives.startswith("// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright 2026 Connor Gow, intraducine, David Brookes, Jelly-RayTian\n"))
+      drives.startswith("// Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below.\n"
+                        "// SPDX-License-Identifier: GPL-3.0-or-later\n"
+                        "// Copyright 2026 Connor Gow, intraducine, David Brookes, Jelly-RayTian\n"
+                        "// Madeira Converter Exception: see LICENSE-EXCEPTION.md\n"))
 
 sources = {p: p.read_text(encoding="utf-8") for p in app.rglob("*.swift")}
 check("no minimal bookmark anywhere in the app (iOS refused them with -2001 after a replug)",
@@ -99,9 +103,10 @@ check("the drives are linked on the main thread before the launch sequence goes 
       and not after_mount.strip() and "self.startWineserver()" in launch
       and "self.startWineserver()" not in before_queue
       and "mountAll" not in body(content, "    private func startWineserver() {"))
+upgrade = "let upgrade = try BCDWineUpgrade.prepareForLaunch(keepInstallScript: keepInstallScript)"
 check("the Wine 12 zero-loss prefix upgrade runs after the main-thread mount and before Wine starts",
-      "let upgrade = try BCDWineUpgrade.prepareForLaunch()" in launch
-      and launch.index("BCDWineUpgrade.prepareForLaunch()") < launch.index("self.startWineserver()"))
+      [line.strip() for line in launch.splitlines()].count(upgrade) == 1
+      and launch.index(upgrade) < launch.index("self.startWineserver()"))
 mount = body(drives, "    @MainActor func mountAll() {")
 check("mountAll does nothing while a game runs", "guard loadFailure == nil, wine_process_is_running() == 0 else { return }" in mount)
 check("mountAll first takes the earlier folder over (until it opens)", mount.index("migrateLegacyFolder()") < mount.index("var next = folders"))
@@ -158,9 +163,16 @@ check("a move takes the game's Workshop items and record, its working folder and
       'for part in ["workshop/content/\\(appID)", "workshop/appworkshop_\\(appID).acf"] {' in mover_src
       and "entry.workingDirectory = to + folder.dropFirst(from.count)" in mover_src
       and "entry.arguments = entry.arguments.replacingOccurrences(of: from, with: to, options: .caseInsensitive)" in mover_src)
+cancel = body(owned, "    func cancelInstall(_ appID: Int, installed: Bool) {")
 check("a removed drive's download places are forgotten; a stop while its drive is unplugged forgets its place",
-      "SteamOwnedLibrary.shared.forgetTargets(onDrive: folder.name)" in drives and "} catch ExternalStorageError.unavailable {" in owned
-      and "func forgetTargets(onDrive name: String) {" in owned and "|| !SteamWorkshopModel.shared.jobs.isEmpty" in owned)
+      "SteamOwnedLibrary.shared.forgetTargets(onDrive: folder.name)" in drives
+      and "setTarget(id, nil)" in body(owned, "    func forgetTargets(onDrive name: String) {")
+      and "} catch ExternalStorageError.unavailable {" in cancel
+      and "setTarget(appID, nil)" in body(cancel, "} catch ExternalStorageError.unavailable {", "\n            }"))
+workshop = read("app/Madeira/BCDSteamWorkshop/SteamWorkshopModel.swift")
+check("storage waits for queued or draining Workshop downloads and removals, independently of failed rows",
+      "|| SteamWorkshopModel.shared.hasStorageWork" in body(owned, "    var hasStorageWork: Bool {")
+      and "current != nil || !queue.isEmpty || removalsInFlight > 0" in body(workshop, "    var hasStorageWork: Bool {"))
 check("a folder in or around BCD's Windows drive, and iOS's temporary copy, are refused",
       "guard chosen != local, !chosen.hasPrefix(local + \"/\"), !local.hasPrefix(chosen + \"/\") else {" in drives
       and '$0.hasSuffix("-Inbox")' in drives)
@@ -183,8 +195,17 @@ run = body(owned, "    private func run(_ appID: Int) async {")
 check("a download goes to its own library and fails rather than fill the device when the drive is gone",
       "throw SteamDriveMissing(name: missing)" in run and "let steamApps = try ExternalDrives.nativeURL(library, write: true)" in run
       and "library: library, installed: true," in run)
-check("a download keeps BCD's DLC and version steps", "await dlc.request(for: info, steamApps: steamApps)" in run
-      and "fetcher.applyBranch(&info, branch: branchToDownload(appID)" in run)
+download_steps = [
+    "try await fetcher.applyBranch(&info, branch: branchToDownload(appID), code: SteamBranch.code(appID))",
+    "let macChannel = try DeckMacInstall.choose(info, steamApps: steamApps)",
+    "let product = macChannel == nil ? info : info.deckMacWithDLC",
+    'let dlcRequest = await dlc.request(for: product, steamApps: steamApps, os: macChannel == nil ? "windows" : "macos")',
+    "folder = try await downloader.install(info, steamApps: steamApps,",
+    "dlc: dlcRequest, macChannel: macChannel,",
+]
+# Consume the calls in order, matching complete lines so commented-out calls do not pass.
+download_lines = iter(line.strip() for line in run.splitlines())
+check("a download keeps BCD's DLC and version steps", all(step in download_lines for step in download_steps))
 check("install picks the paused, installed, chosen, then default library",
       "ExternalInstallTarget.select(existing: targets[appID], installed: installed, requested: library, fallback: Self.installLibrary)" in owned)
 check("uninstall deletes through the drive's checked path and keeps the record when it fails",
@@ -490,7 +511,21 @@ else:
     with tempfile.TemporaryDirectory(prefix="bcd-external-") as tmp:
         d = Path(tmp)
         (d / "main.swift").write_text(fixtures + native_main)
-        compiled = subprocess.run([swiftc, "-swift-version", "5", "-sanitize=address", str(d / "main.swift"),
+        # SteamInstallFiles.sizeOnDisk uses the Mac ACF readers. Keep those production methods without the live client.
+        integration = root / "app/GLaDiOS/App/Integration"
+        catalog = read(integration / "DeckMacCatalog.swift")
+        storage_mac = read(integration / "DeckMacStorage.swift")
+        mac = d / "Mac.swift"
+        mac.write_text("import Foundation\nenum DeckMacInstall {\n"
+                       + body(catalog, "    static func installedBuild(")
+                       + "}\nenum DeckMacStorage {\n"
+                       + body(storage_mac, "    static var invalid: SteamFileError {")
+                       + body(storage_mac, "    static func existing(")
+                       + body(storage_mac, "    static func allocated(") + "}\n")
+        core = [root / "app/GLaDiOS/Core" / (name + ".swift") for name in
+                ("DeckMacGame", "DeckMacBundle", "DeckMacJIT", "DeckMacPacks")]
+        compiled = subprocess.run([swiftc, "-j", "1", "-num-threads", "1", "-swift-version", "5", "-sanitize=address",
+                                   str(d / "main.swift"), mac, *core,
                                    *[str(app / n) for n in ["ExternalStorage.swift", "SteamInstall.swift", "SteamKeyValues.swift"]],
                                    "-o", str(d / "check")], capture_output=True, text=True)
         check("the production pieces compile on the host", compiled.returncode == 0)
