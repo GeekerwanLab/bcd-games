@@ -10,6 +10,8 @@
 //  bcd.cfg key). BCDLaunch exports them at every launch.
 //
 
+// Modified 2026-12-28 for GLaDiOS. Commit both backup keys together when an install moves.
+
 import SwiftUI
 import UIKit
 
@@ -180,11 +182,8 @@ enum BCDGameRekey {
             UserDefaults.standard.set(shown, forKey: tipKey)
         }
         // The save-backup record (BCDSaveBackups/GameSaveWork.swift).
-        let record = GameSaveStore.record(old.lowercased())
-        if record != GameSaveRecord(), GameSaveStore.record(new.lowercased()) == GameSaveRecord() {
-            GameSaveStore.update(new.lowercased()) { $0 = record }
-            GameSaveStore.update(old.lowercased()) { $0 = GameSaveRecord() }
-        }
+        do { try GameSaveStore.rekey(from: old.lowercased(), to: new.lowercased()) }
+        catch { LogStore.shared.log(error.localizedDescription); return }
         LogStore.shared.log("[external] a game's settings followed it to its new place")
     }
 
