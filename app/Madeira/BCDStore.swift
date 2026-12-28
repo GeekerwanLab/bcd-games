@@ -4,6 +4,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+// Modified 2026-12-28 for GLaDiOS. Identify a download separately from the game it installs.
 
 import Foundation
 import SwiftUI
@@ -108,6 +109,14 @@ struct BCDDownload: Identifiable, Hashable {
     /// Where the bytes come from while it downloads, said only when the player turned on downloads from a PC on this network ("From a PC on
     /// this network · 2 GB so far", "From Steam's servers"); nil otherwise, and the row says nothing more.
     var source: String? = nil
+    /// A replacement download can have the same game, progress and state.
+    var steamTransferID: UUID? = nil
+    struct StopTarget: Equatable {
+        let id: String
+        let store: BCDStoreFront
+        let steamTransferID: UUID?
+    }
+    var stopTarget: StopTarget { StopTarget(id: id, store: store, steamTransferID: steamTransferID) }
     var fraction: Double { totalBytes > 0 ? min(1, Double(doneBytes) / Double(totalBytes)) : 0 }
 }
 
@@ -242,6 +251,10 @@ enum BCDDownloadResume {
     weak var actions: BCDActions?
 
     init(actions: BCDActions? = nil) { self.actions = actions }
+
+    func stopTarget(for id: String) -> BCDDownload.StopTarget? {
+        downloads.first { $0.id == id }?.stopTarget
+    }
 
     /// Paused and failed are mutually exclusive. Progress and sorting may
     /// change without changing what the player is confirming.

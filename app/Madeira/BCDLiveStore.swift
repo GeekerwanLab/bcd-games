@@ -5,6 +5,7 @@
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Modified 2026-12-27 for GLaDiOS: refresh the selected external drive independently.
+// Modified 2026-12-28 for GLaDiOS. Check the displayed Steam task against the live queue before stopping it.
 
 import Combine
 import Foundation
@@ -502,6 +503,7 @@ import os
             var item = BCDDownload(id: BCDLiveID.steam(appID), title: names[appID] ?? "Steam 游戏", store: .steam,
                                    doneBytes: Int64(clamping: progress.doneBytes), totalBytes: Int64(clamping: progress.totalBytes),
                                    bytesPerSecond: download.state == .active ? progress.bytesPerSecond : 0)
+            item.steamTransferID = download.transferID
             // A repair, an update or a moved game first reads the files already there (DepotDownloader.checkExisting, from Madeira #464).
             if download.state == .active, progress.phase == .checking {
                 let done = progress.checkTotal > 0 ? Int(Double(progress.checkDone) / Double(progress.checkTotal) * 100) : 0
@@ -968,7 +970,10 @@ import os
         if epic(.cancel, id) { return }
         if ea(.cancel, id) { return }
         if amazon(.cancel, id) { return }
-        guard case .steam(let appID)? = BCDLiveID.parse(id) else { return }
+        guard case .steam(let appID)? = BCDLiveID.parse(id),
+              let target = store.stopTarget(for: id), target.store == .steam,
+              let transferID = target.steamTransferID,
+              SteamOwnedLibrary.shared.downloads[appID]?.transferID == transferID else { return }
         SteamOwnedLibrary.shared.cancelInstall(appID, installed: SteamGamesModel.shared.games.contains { $0.id == appID })
     }
 

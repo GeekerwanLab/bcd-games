@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-28 for GLaDiOS. Require a matching Stop target before cancellation.
 """What the classic interface did for a person, kept in BCD's interface, and no "Madeira" in
 what a person reads (docs/research/parity-2026-10-18.md, the parity audit of 2026-10-18).
 
@@ -208,7 +209,9 @@ check("BCDDownloadButton(paused: download.paused, failed: download.failed != nil
       and 'chip("Cancel", symbol: "xmark"' in controls and 'chip("Stop download"' in controls
       and 'chip("Keep downloading"' in controls and "store.actions?.cancelDownload(download.id)" in controls,
       "Downloads: every download has its main button and Cancel, and Cancel asks first in the row")
-check(controls.index("if stopping == download.id") < controls.index("cancelDownload"),
+check("stopping = download.stopTarget" in block(downloads, "private func ask(")
+      and controls.index("if stopping == download.stopTarget") < controls.index("guard stopping == download.stopTarget")
+      < controls.index("guard store.stopTarget(for: download.id) == download.stopTarget") < controls.index("cancelDownload"),
       "Downloads: Cancel stops the download only after Stop download")
 chip = block(downloads, "private func chip(")
 check("Button(action: action)" in chip and ".bcdFocusable(id, cornerRadius: 22, action: action)" in chip,

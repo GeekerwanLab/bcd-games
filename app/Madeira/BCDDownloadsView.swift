@@ -4,6 +4,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+// Modified 2026-12-28 for GLaDiOS. Keep Stop attached to the original download across row updates.
 
 import SwiftUI
 // Modified by BCD on 2026-12-03 for the Edition download queue.
@@ -19,7 +20,7 @@ struct BCDDownloadsView: View {
     @Environment(\.bcdMenu) private var menu
     var nativeControllerNavigation = false
     /// The download whose Cancel waits for an answer.
-    @State private var stopping: String?
+    @State private var stopping: BCDDownload.StopTarget?
 
     var body: some View {
         GeometryReader { bounds in
@@ -158,14 +159,16 @@ struct BCDDownloadsView: View {
 
     /// Pause, Resume or Try again, and Cancel; after Cancel, the question in their place.
     @ViewBuilder private func controls(_ download: BCDDownload) -> some View {
-        if stopping == download.id {
+        if stopping == download.stopTarget {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Stop this download? A game that isn't installed yet loses what has come down so far. An update just stops, and the game stays as it is.")
                     .font(BCDStyle.body(13)).foregroundStyle(BCDStyle.textSoft)
                     .fixedSize(horizontal: false, vertical: true)
                 pair {
                     chip("Stop download", symbol: "xmark", id: "downloads.\(download.id).stop", tint: BCDStyle.alert) {
+                        guard stopping == download.stopTarget else { return }
                         stopping = nil
+                        guard store.stopTarget(for: download.id) == download.stopTarget else { return }
                         store.actions?.cancelDownload(download.id)
                     }
                     chip("Keep downloading", symbol: "arrow.uturn.backward", id: "downloads.\(download.id).keep") {
@@ -215,7 +218,7 @@ struct BCDDownloadsView: View {
     private var waitingForWindows: Bool { nativeControllerNavigation && store.windowsRunning }
 
     private func ask(_ download: BCDDownload) {
-        withAnimation(.easeOut(duration: 0.15)) { stopping = download.id }
+        withAnimation(.easeOut(duration: 0.15)) { stopping = download.stopTarget }
         if focus.controllerActive { focus.focused = "downloads.\(download.id).keep" }
     }
 
