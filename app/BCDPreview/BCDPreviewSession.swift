@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-28 for GLaDiOS: show the same sample audio output in the HUD and menu.
 
 import SwiftUI
 import UIKit
@@ -211,6 +212,12 @@ private struct BCDPreviewSessionStage: View {
     func starting(_ action: BCDStartingAction) { print("[preview] starting \(action)") }
 }
 
+// The game layer and audio renderer are absent. Render their sample output with the app's view.
+typealias DeckMediaLive = DeckMediaStatus
+extension DeckMediaStatus {
+    init() { self.init(hdr: true, audio: BCDPreviewSessionSamples.hudData.deckAudio) }
+}
+
 enum BCDPreviewSessionSamples {
     /// A frame-time graph with a few slow frames: 30 seconds of quarter seconds.
     static let hudGraph: [Float] = (0..<120).map { i in
@@ -230,6 +237,7 @@ enum BCDPreviewSessionSamples {
         d.thermal = 1; d.lowPower = false; d.batteryPercent = 82
         d.api = "D3D11 64"; d.renderSize = "1408x648"; d.outputSize = "2816x1296"; d.upscale = "MetalFX 2x"
         d.playSeconds = 2530; d.clock = "21:05"; d.build = "602"
+        d.deckAudio = "5.1"
         d.graph = hudGraph
         return d
     }

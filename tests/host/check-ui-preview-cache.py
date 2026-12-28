@@ -3,6 +3,7 @@
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Portions copyright 2026 creeper4004: colour profiles and Settings > Appearance, from thebcd69/bcd-games pull request #27; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+# Modified 2026-12-28 for GLaDiOS: exercise invalidation for GLaDiOS sources, assets and the compression module.
 """Preview reuse must preserve invalidation, failure and parallel-check isolation.
 
 Run the production cache with small stand-in compiler outputs. Real compilation
@@ -32,12 +33,20 @@ with tempfile.TemporaryDirectory(prefix="bcd-preview-cache-check-") as tmp:
     art = base / "art"
     for folder in (app, samples, sdk, art / "620", base / "bin"):
         folder.mkdir(parents=True)
+    deck = src / "app/GLaDiOS"
+    added = [app / "ConfigCatalog.swift", app / "ConfigCatalog.generated.swift",
+             deck / "Core/DeckDisplayPolicy.swift", deck / "App/Views/DeckSettings.swift",
+             deck / "App/Integration/DeckHub.swift", deck / "Runtime/Files/DeckCompression/DeckCompression.h",
+             deck / "Runtime/Files/DeckCompression/module.modulemap"]
+    for path in added:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("original")
     (app / "BCDThemes.json").write_text("[]")
     source = app / "BCDCacheCheck.swift"
     source.write_text("let value = 1\n")
     (samples / "Sample.swift").write_text("let sample = 1\n")
     (app / "BCDLiveStore.swift").write_text("excluded engine file")
-    for name in ("BCDLogo.imageset", "AppIcon.appiconset"):
+    for name in ("GLaDiOSMark.imageset", "AppIcon.appiconset"):
         folder = app / "Assets.xcassets" / name
         folder.mkdir(parents=True)
         (folder / "Contents.json").write_text("{}")
@@ -108,18 +117,24 @@ with tempfile.TemporaryDirectory(prefix="bcd-preview-cache-check-") as tmp:
         nested = app / "BCDEpic/Engine.swift"
         nested.parent.mkdir()
         nested.write_text("an engine-only file outside the top-level preview glob")
+        # The existing BCD screens stay in the build. The live picker and nested engines stay out.
+        picker = deck / "App/Views/DeckResolutionPicker.swift"
+        picker.write_text("engine-only resolution settings")
+        expected = [source, samples / "Sample.swift"] + [p for p in added if p.suffix == ".swift"]
+        assert sorted(preview._sources(app.glob("BCD*.swift"))) == sorted(expected)
         preview.build(base / "nested-engine-file")
         assert len(attempts) == 3
 
         mutations = [
             lambda: (app / "BCDThemes.json").write_text('[ {"version":1} ]'),
             lambda: (samples / "Sample.swift").write_text("let sample = 2"),
-            lambda: (app / "Assets.xcassets/BCDLogo.imageset/Contents.json").write_text('{"new":1}'),
+            lambda: (app / "Assets.xcassets/GLaDiOSMark.imageset/Contents.json").write_text('{"new":1}'),
             lambda: (sdk / "SDKSettings.json").write_text('{"Version":"2"}'),
             lambda: versions.update(swift="Swift version 2"),
             lambda: versions.update(xcode="Xcode 2"),
             lambda: (art / "620/header.jpg").write_bytes(b"new picture"),
         ]
+        mutations.extend(lambda path=path: path.write_text("modified") for path in added)
         for index, mutate in enumerate(mutations, 4):
             mutate()
             preview.build(base / f"invalidated-{index}")

@@ -2,6 +2,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Modified 2026-12-27 for GLaDiOS: simulate accepted Windows resumes in the sample store.
+// Modified 2026-12-28 for GLaDiOS: feed the preview shop from the same local library sample.
 
 import Foundation
 import SwiftUI
@@ -112,6 +113,7 @@ extension BCDStore {
                                        freeDeviceBytes: 58_600_000_000, totalDeviceBytes: 256_000_000_000,
                                        freeExternalBytes: empty ? nil : 412_000_000_000,
                                        externalDriveName: empty ? nil : "Kingston SSD")
+        DeckFixtures.library = store
         return store
     }
 }
@@ -129,4 +131,19 @@ private func withArt(_ game: BCDGame, steam app: Int) -> BCDGame {
     game.heroArt = file("library_hero", "jpg")
     game.logoArt = file("logo", "png")
     return game
+}
+
+/// The preview only has bundled art and sample titles. Do not fall through to a live search.
+@MainActor enum DeckFixtures {
+    static weak var library: BCDStore?
+
+    static func shop(term: String) throws -> DeckShowcase? {
+        guard let library else { throw DeckShopError.unavailable }
+        let offers = library.games.compactMap { game -> DeckOffer? in
+            guard game.store == .steam, let id = UInt32(game.id),
+                  term.isEmpty || game.title.localizedCaseInsensitiveContains(term) else { return nil }
+            return DeckOffer(id: id, title: game.title, images: game.headerArt, quote: nil)
+        }
+        return DeckShowcase(groups: [.hot: offers])
+    }
 }
