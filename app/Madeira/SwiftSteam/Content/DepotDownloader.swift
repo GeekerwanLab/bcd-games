@@ -32,6 +32,7 @@
 // Modified by BCD (thebcd69), 2026-11-05: chunks from a PC on the same network first (SteamLANPeer; Settings › Accounts › Steam, off by default):
 // `peer` in the chunk loop and `fetchChunk`, `lanPeerSource`. With the setting off none of it runs and the download is what it was.
 
+// Modified 2026-12-28 for GLaDiOS. Verify stale resume records against the installed files.
 import Foundation
 import zlib
 import CommonCrypto
@@ -566,6 +567,25 @@ final class DepotDownloader {
             try Task.checkCancellation()
             let journalURL = journalDir.appendingPathComponent("depot_\(plan.depotID)_\(plan.manifestGID).journal")
             let done = JournalWriter.load(journalURL)
+            var ledger = stat()
+            let stamped = !done.isEmpty && stat(journalURL.path, &ledger) == 0
+            var invalidated = false
+            // Clear stale keys before resizing, keeping the journal for paused installs.
+            // Otherwise a second interruption can turn a preallocated file into a false hit.
+            func invalidate(_ file: Int, _ chunks: Int) throws {
+                guard !invalidated, !done.isEmpty,
+                      (0..<chunks).contains(where: { done.contains(WorkItem(file: file, chunk: $0).key) }) else { return }
+                try Data().write(to: journalURL, options: .atomic)
+                invalidated = true
+            }
+            func reusable(_ file: stat) -> Bool {
+                guard stamped else { return false }
+                let changed = file.st_ctimespec
+                // Ties are ambiguous on volumes with coarse timestamp resolution.
+                let checkpoint = ledger.st_mtimespec
+                return changed.tv_sec == checkpoint.tv_sec
+                    ? changed.tv_nsec < checkpoint.tv_nsec : changed.tv_sec < checkpoint.tv_sec
+            }
             var paths: [String] = []
             var existing: [Bool] = []
             var pending: [WorkItem] = []
@@ -574,6 +594,7 @@ final class DepotDownloader {
                 // A later depot lists this file too: its copy is the one installed.
                 if !file.isDirectory, file.flags & 0x200 == 0,
                    let owner = lastOwner[key(file.filename)], owner != planIndex {
+                    try invalidate(fileIndex, file.chunks.count)
                     overridden += 1
                     paths.append(""); existing.append(false); continue
                 }
@@ -595,9 +616,10 @@ final class DepotDownloader {
                 existing.append(hadContent)
                 // A regular file already at its manifest length (every file of a repair) needs no open; anything else is
                 // created or resized.
-                if !(found && (before.st_mode & S_IFMT) == S_IFREG && UInt64(before.st_size) == file.size) {
-                    try sizeFile(url.path, to: file.size)
-                }
+                let sized = found && (before.st_mode & S_IFMT) == S_IFREG && UInt64(before.st_size) == file.size
+                let resume = sized && reusable(before)
+                if !resume { try invalidate(fileIndex, file.chunks.count) }
+                if !sized { try sizeFile(url.path, to: file.size) }
                 paths.append(url.path)
                 result.fileCount += 1
                 let deferred = onDemand && DeckMacPacks.files[file.filename] == file.size
@@ -610,7 +632,7 @@ final class DepotDownloader {
                     }
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
                     result.totalBytes += UInt64(chunk.compressedSize)
-                    if done.contains(item.key) {
+                    if resume && done.contains(item.key) {
                         result.doneBytes += UInt64(chunk.compressedSize)
                     } else {
                         pending.append(item)
@@ -2017,13 +2039,18 @@ final class JournalWriter {
             FileManager.default.createFile(atPath: url.path, contents: nil)
         }
         handle = try FileHandle(forUpdating: url)
-        // A previous attempt killed mid-write can leave a partial last line;
-        // start on a fresh line so the first new key is not glued onto it.
-        let end = handle.seekToEndOfFile()
+        // Only a newline commits a key. Trim an unfinished hex prefix instead of
+        // letting the next append turn it into a different valid chunk number.
+        let end = try handle.seekToEnd()
         if end > 0 {
-            handle.seek(toFileOffset: end - 1)
-            if handle.readData(ofLength: 1) != Data([0x0A]) { buffer = "\n" }
-            handle.seekToEndOfFile()
+            let start = end - min(end, 17) // At most 16 hex digits and the previous newline.
+            try handle.seek(toOffset: start)
+            let tail = try handle.readToEnd() ?? Data()
+            if tail.last != 0x0A {
+                let valid = tail.lastIndex(of: 0x0A).map { start + UInt64($0) + 1 } ?? 0
+                try handle.truncate(atOffset: valid)
+            }
+            try handle.seekToEnd()
         }
     }
 
@@ -2045,9 +2072,10 @@ final class JournalWriter {
     }
 
     static func load(_ url: URL) -> Set<UInt64> {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              let end = text.lastIndex(of: "\n") else { return [] }
         var keys = Set<UInt64>()
-        for line in text.split(separator: "\n") { if let key = UInt64(line, radix: 16) { keys.insert(key) } }
+        for line in text[...end].split(separator: "\n") { if let key = UInt64(line, radix: 16) { keys.insert(key) } }
         return keys
     }
 }
