@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-27 for GLaDiOS. Require errors removing the final location record to propagate.
 """Game setup (round 604): Windows version, components, CPU translation presets, game fixes, Wine desktop.
 app/Madeira/BCDGameSetup/, BCDGameSetupRules.swift, BCDGameSetupTables.swift, BCDGameSetupPage.swift.
 
@@ -125,8 +126,8 @@ check("Wine's system files: nothing that exists with content is replaced", "== 0
 check("the icon row hooks once into the Library section, for a game with no store picture", page_live.count("exeIconRows(entry)") == 1 and "entry.coverFile == nil" in live and "entry.steamAppID == nil" in live)
 check("the program is only read for its icon (no write to it): BCDExeIcon reads through a memory map and writes nothing", ".alwaysMapped" in exeicon and "write(" not in code(exeicon))
 check("a save folder moves only with no session, and only roots that are eligible folders", "guard !Self.sessionRunning" in live and "BCDSaveRedirect.isEligible" in live)
-check("the redirect never deletes: its only removal is the link a restore replaces", len(re.findall(r"removeItem", code(redirect))) == 2 and "try fm.removeItem(at: target)   // the link only" in redirect
-      and "if list.isEmpty { try? FileManager.default.removeItem(at: url); return }" in redirect)
+check("only the restored link and an empty location table are removed", len(re.findall(r"removeItem", code(redirect))) == 2 and "try fm.removeItem(at: target)   // the link only" in redirect
+      and "if list.isEmpty { try FileManager.default.removeItem(at: url); return }" in redirect)
 check("redirect links are relative", "relativePath(from: source, to: destination)" in redirect and "withDestinationPath: relative" in redirect)
 
 # How a game starts (C8, C9).
