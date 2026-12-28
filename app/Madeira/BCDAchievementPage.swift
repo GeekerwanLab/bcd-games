@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-28 for GLaDiOS: retain controller focus while achievements refresh.
 
 import CryptoKit
 import SwiftUI
@@ -164,6 +165,11 @@ struct BCDAchievementPage: View {
         _backend = State(initialValue: backend ?? BCDAchievementSource.make())
     }
     private var layout: BCDLayout { BCDLayout.of(horizontal: horizontal, vertical: vertical) }
+    // Keep the selected button registered while its action is busy. Do not offer
+    // it as a new target until loading finishes. refresh() rejects a second press.
+    private var refreshFocusable: Bool {
+        !loading || (focus.controllerActive && focus.ownsLayer(Self.layer) && focus.focused == "achievements.refresh")
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -173,7 +179,7 @@ struct BCDAchievementPage: View {
                 Spacer()
                 Button(action: refresh) { Label("Refresh", systemImage: "arrow.clockwise").frame(minHeight: 44) }
                     .buttonStyle(.plain).disabled(loading)
-                    .bcdFocusable("achievements.refresh", enabled: !loading, cornerRadius: 12, action: refresh)
+                    .bcdFocusable("achievements.refresh", enabled: refreshFocusable, cornerRadius: 12, action: refresh)
             }.padding(.horizontal, layout.gutter)
             ScrollViewReader { scroller in
               ScrollView {
@@ -222,19 +228,31 @@ struct BCDAchievementPage: View {
             focus.openLayer(Self.layer)
             focus.setHandlers([(BCDHint(button: .a, title: "Select"), {}), (BCDHint(button: .b, title: "Back"), close)])
             focus.focused = "achievements.back"
-            backend?.invalidated = { invalidate() }
+            backend?.invalidated = {
+                if focus.controllerActive, focus.ownsLayer(Self.layer), focus.focused?.hasPrefix("achievements.row.") == true {
+                    focus.focused = "achievements.refresh"
+                }
+                invalidate()
+            }
             refresh()
         }
         .onChange(of: rows, initial: true) { _, updated in
             let ids = updated.map { "achievements.row.\($0.id)" }
             focus.setNavigator(Self.layer, owner: navigator) { direction in
                 guard let selected = focus.focused else { return false }
+                // Pending rows and the disabled button can still have frames during a transition.
+                if loading {
+                    if direction == .left, selected == "achievements.refresh" { focus.focused = "achievements.back" }
+                    return true
+                }
                 switch direction {
                 case .down:
-                    if let index = ids.firstIndex(of: selected), index + 1 < ids.count {
+                    if selected == "achievements.back" || selected == "achievements.refresh" {
+                        // Down can arrive before SwiftUI unregisters the old rows.
+                        guard let first = rows.first else { return true }
+                        focus.focused = "achievements.row.\(first.id)"
+                    } else if let index = ids.firstIndex(of: selected), index + 1 < ids.count {
                         focus.focused = ids[index + 1]
-                    } else if let first = ids.first, selected == "achievements.back" || selected == "achievements.refresh" {
-                        focus.focused = first
                     } else { return false }
                 case .up:
                     guard let index = ids.firstIndex(of: selected) else { return false }
