@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-28 for GLaDiOS. Verify current notices, subscription prompts and host build inputs.
 """Steam Workshop in BCD (app/Madeira/BCDWorkshop.swift, BCDWorkshopView.swift, BCDSteamWorkshop/; docs/STEAM_LIBRARY.md, "Steam Workshop").
 
 Never contacts Steam. Part A reads the sources: the Workshop does nothing until the player opens a page and presses a button, what changes the
@@ -22,12 +23,16 @@ from pathlib import Path
 R = Path(__file__).resolve().parents[2]
 APP = R / "app/Madeira"
 SHOP = APP / "BCDSteamWorkshop"
+DECK = R / "app/GLaDiOS"
+INTEGRATION = DECK / "App/Integration"
 HEADER = ["// SPDX-License-Identifier: GPL-3.0-only",
           "// Copyright 2026 thebcd69 (BCD)",
           "// BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md."]
 UPSTREAM_HEADER = ["// SPDX-License-Identifier: GPL-3.0-or-later",
                    "// Copyright 2026 ft7t8drgwf-wq",
                    "// Madeira Converter Exception: see LICENSE-EXCEPTION.md"]
+NOTICE = "// Modified 2026-12-22 for GLaDiOS. Retain the original license and additional notices below."
+RESUME = "// Modified 2026-12-27 for GLaDiOS: report whether a Windows resume passed the normal Steam install checks."
 ap = argparse.ArgumentParser()
 ap.add_argument("--require-swift", action="store_true")
 args = ap.parse_args()
@@ -50,6 +55,14 @@ def code(text):
     return "\n".join(re.sub(r'"(?:[^"\\]|\\.)*"', '""', line.split("//")[0]) for line in text.split("\n"))
 
 
+def block(text, declaration):
+    """A single multiline Swift declaration, ending at a brace with matching indentation."""
+    matches = list(re.finditer(r"^([ \t]*)" + re.escape(declaration) + r".*?^\1}[ \t]*$", text, re.M | re.S))
+    if len(matches) != 1:
+        raise ValueError(f"Expected one Swift declaration: {declaration}")
+    return matches[0].group()
+
+
 def literals(text):
     return re.findall(r'"((?:[^"\\]|\\.)*)"', text)
 
@@ -66,7 +79,8 @@ preview_py = read(R / "tools/ui-preview.py")
 
 for f in [APP / "BCDWorkshop.swift", APP / "BCDWorkshopView.swift", SHOP / "BCDWorkshopLive.swift", R / "app/BCDPreview/BCDWorkshopSample.swift",
           R / "tests/host/steam_workshop_ui_checks.swift"]:
-    check(f"{f.name}: BCD's licence header, exactly", read(f).split("\n")[:3] == HEADER)
+    expected = ([NOTICE] if f.name in ("BCDWorkshop.swift", "BCDWorkshopLive.swift") else []) + HEADER
+    check(f"{f.name}: BCD's licence header, exactly", read(f).splitlines()[:len(expected)] == expected)
 # steam_workshop_files_checks.swift is mostly Madeira's (#491): BCD's copyright, no "BCD Material" line (LICENSE-BCD.md section 1),
 # and the credit (owner 2026-11-06).
 wf = read(R / "tests/host/steam_workshop_files_checks.swift")
@@ -75,15 +89,20 @@ check("steam_workshop_files_checks.swift: BCD's copyright and the Madeira credit
 check("check-steam-workshop.py: BCD's licence header, exactly", [l.replace("# ", "// ", 1) for l in read(__file__).split("\n")[1:4]] == HEADER)
 for f in [SHOP / "SteamWorkshopFiles.swift", SHOP / "SteamWorkshopModel.swift"]:
     lines = read(f).split("\n")
-    check(f"{f.name}: the contributor's licence lines are untouched", lines[:3] == UPSTREAM_HEADER)
+    expected = ([NOTICE] if f.name == "SteamWorkshopModel.swift" else []) + UPSTREAM_HEADER
+    check(f"{f.name}: the contributor's licence lines are untouched", lines[:len(expected)] == expected)
     check(f"{f.name}: marked as modified by BCD, with the date (GPL-3.0 section 5)", "Modified by BCD (thebcd69), 2026-11-05" in "\n".join(lines[:8]))
 for f in ["SwiftSteam/Core/SteamProtocol.swift", "SwiftSteam/Core/SteamSession.swift", "SwiftSteam/Core/SteamCMSession.swift",
           "SwiftSteam/Content/DepotDownloader.swift", "SteamOwnedLibrary.swift", "SwiftSteam/Library/SteamAppInfo.swift"]:
     head = read(APP / f).split("import ", 1)[0]
     check(f"{f}: marked as modified by BCD for the Workshop, with the date", re.search(r"Modified by BCD \(thebcd69\), 2026-11-05: [^\n]*(Workshop|callServiceMethodWithResult)", head) is not None)
-    check(f"{f}: the original licence lines are untouched",
-          head.split("\n")[0] == "// SPDX-License-Identifier: GPL-3.0-or-later" and head.split("\n")[1].startswith("// Copyright 2026 ")
-          and head.split("\n")[2] == "// Madeira Converter Exception: see LICENSE-EXCEPTION.md")
+    lines = head.splitlines()
+    expected = [NOTICE] if f in ("SwiftSteam/Content/DepotDownloader.swift", "SwiftSteam/Library/SteamAppInfo.swift") else []
+    if f == "SteamOwnedLibrary.swift":
+        expected = [NOTICE, RESUME]
+    authors = "125hz" if f.endswith("/SteamCMSession.swift") else "Jfishin, 125hz"
+    expected += [UPSTREAM_HEADER[0], "// Copyright 2026 " + authors, UPSTREAM_HEADER[2]]
+    check(f"{f}: the original licence lines are untouched", lines[:len(expected)] == expected)
 for f in [APP / "BCDWorkshop.swift", APP / "BCDWorkshopView.swift", SHOP / "BCDWorkshopLive.swift", SHOP / "SteamWorkshopFiles.swift", SHOP / "SteamWorkshopModel.swift"]:
     rel = f.relative_to(APP).as_posix()
     check(f"{f.name}: built by the Xcode project (build file, reference and group entry)",
@@ -124,8 +143,10 @@ check("the live backend subscribes and unsubscribes only inside its subscribe/un
 check("subscribing, both unsubscribes and removing files each ask first; a download and a stop do not",
       all(f"case .{a}: return" in rules for a in ["subscribe", "unsubscribeAndRemove", "unsubscribeKeep", "remove"])
       and "case .download, .update, .stop: return nil" in rules)
+promise = literals(block(rules, "static func subscribeQuestion("))
 check("a download is the model's own queue; a subscribe also downloads, which the question says",
-      "download(item, appID: appID)" in model and "BCD then downloads it" in rules)
+      "download(item, appID: appID)" in code(block(model, "func subscribe("))
+      and any("GLaDiOS then downloads it" in text or "GLaDiOS 随后会将其下载" in text for text in promise))
 check("older single-file items download only from Steam's hosts over https",
       'host.hasSuffix(".steamusercontent.com")' in model and 'url.scheme == "https"' in model and 'text = "https://"' in model)
 check("an item is a manifest of the app's own Workshop depot, through the downloader's chunk path",
@@ -192,14 +213,23 @@ check("CI runs this check", "run: python3 tests/host/check-steam-workshop.py --r
 if not shutil.which("xcrun"):
     check("xcrun swiftc is here for the Swift parts", not args.require_swift)
 else:
-    swiftc = ["xcrun", "swiftc", "-parse-as-library", "-swift-version", "5"]
+    swiftc = ["xcrun", "swiftc", "-j", "1", "-num-threads", "1", "-parse-as-library", "-swift-version", "5"]
+    mac = [DECK / "Core" / (name + ".swift") for name in ("DeckMacGame", "DeckMacBundle", "DeckMacJIT", "DeckMacPacks")]
     # B1: the items, the requests and Valve's record, under AddressSanitizer.
     with tempfile.TemporaryDirectory(prefix="steam-workshop-files-") as tmp:
         t = Path(tmp)
         shutil.copy(R / "tests/host/steam_workshop_files_checks.swift", t / "checks.swift")
+        # SteamInstallFiles reads Mac allocations. Include its production ACF readers without starting the client.
+        catalog = block(read(INTEGRATION / "DeckMacCatalog.swift"), "enum DeckMacInstall {")
+        storage = block(read(INTEGRATION / "DeckMacStorage.swift"), "enum DeckMacStorage {")
+        (t / "Mac.swift").write_text(
+            "import Foundation\nenum DeckMacInstall {\n" + block(catalog, "static func installedBuild(") +
+            "\n}\nenum DeckMacStorage {\n" + "\n".join(block(storage, decl) for decl in
+            ("static var invalid:", "static func existing(", "static func allocated(")) + "\n}\n")
         build = subprocess.run(swiftc + ["-sanitize=address", "-o", str(t / "check"), str(t / "checks.swift"), str(SHOP / "SteamWorkshopFiles.swift"),
                                          str(APP / "SwiftSteam/Proto/SteamProtoMessages.swift"), str(APP / "SwiftSteam/Core/SteamError.swift"),
-                                         str(APP / "SteamKeyValues.swift"), str(APP / "SteamInstall.swift"), str(APP / "ExternalStorage.swift")],
+                                         str(APP / "SteamKeyValues.swift"), str(APP / "SteamInstall.swift"), str(APP / "ExternalStorage.swift"),
+                                         t / "Mac.swift", *mac],
                                capture_output=True, text=True)
         check("SteamWorkshopFiles.swift compiles on the host with the protobuf helpers", build.returncode == 0, (build.stderr or build.stdout)[-3000:])
         if build.returncode == 0:
@@ -211,16 +241,18 @@ else:
     end = page.index("// MARK: - Opening the page")
     with tempfile.TemporaryDirectory(prefix="steam-workshop-ui-") as tmp:
         t = Path(tmp)
-        (t / "BCDStore.swift").write_text(read(APP / "BCDStore.swift"))
-        (t / "BCDGameDLC.swift").write_text(read(APP / "BCDGameDLC.swift"))
-        (t / "BCDWorkshop.swift").write_text(rules)
-        (t / "Rules.swift").write_text("import Combine\nimport Foundation\nimport SwiftUI\n\n" + page[start:end])
-        shutil.copy(R / "tests/host/steam_workshop_ui_checks.swift", t / "Main.swift")
-        r = subprocess.run(swiftc + ["-o", str(t / "rules"), str(t / "BCDStore.swift"), str(t / "BCDGameDLC.swift"), str(t / "BCDWorkshop.swift"),
-                                     str(t / "Rules.swift"), str(t / "Main.swift")], capture_output=True, text=True)
+        # Use BCDStore and its real catalog and badge types. The filesystem scanner needs an app session.
+        badges = read(INTEGRATION / "DeckSteamBadges.swift")
+        (t / "Badges.swift").write_text(badges[:badges.index("    private var cache:")] + "}\n#endif\n")
+        (t / "Rules.swift").write_text(page[:page.index("import UIKit")] + page[start:end])
+        sources = [APP / "BCDStore.swift", APP / "BCDGameDLC.swift", APP / "BCDWorkshop.swift", INTEGRATION / "DeckHub.swift",
+                   DECK / "Core/DeckCatalog.swift", DECK / "Core/DeckCollections.swift", *mac, t / "Badges.swift",
+                   t / "Rules.swift", R / "tests/host/steam_workshop_ui_checks.swift"]
+        r = subprocess.run(swiftc + ["-o", t / "rules", *sources], capture_output=True, text=True)
         check("the pages' rules compile on their own with the page's rules and BCDStore.swift", r.returncode == 0, (r.stderr or r.stdout)[-3000:])
         if r.returncode == 0:
-            r = subprocess.run([str(t / "rules"), "-AppleLocale", "en_US", "-AppleLanguages", "(en)"], capture_output=True, text=True, timeout=120)
+            r = subprocess.run([str(t / "rules"), "-AppleLocale", "en_US", "-AppleLanguages", "(en)",
+                                "-AppleICUNumberSymbols", '{"0" = ".";}'], capture_output=True, text=True, timeout=120)
             print("\n".join("     " + line for line in r.stdout.strip().split("\n")))
             check("the pages' rules hold (captions, the card's actions, the questions, the words)", r.returncode == 0, (r.stdout + r.stderr)[-2500:])
 
