@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-28 for GLaDiOS. Check the complete orientation copy for each source tree.
 """The screen orientation lock for a game's session (BCDOrientation.swift, BCDOrientationLive.swift).
 
 Opt-in: off is today's behaviour. Settings › Graphics › Screen orientation (bcd.cfg `orientation-lock`) and a game's
 page (its library entry's `orientationLock`) choose "follow the device" (the default), "landscape" or a landscape with the
 camera on a side; the game's own choice wins. While a library session runs and the choice is a landscape, the interface
 stays in landscape whatever the device's position, and it follows the device again when the session ends. Checks:
-  1. The choice and the rule, compiled on the host (BCDOrientation.swift without its UIKit part) and run: the words, the
+  1. The choice and the rule, compiled on the host (BCDOrientation.swift without its UIKit part) and run: the words, full labels and inherited captions, the
      default, an unknown word, every pair of Settings and game words, the game page's list.
   2. The UIKit part, type-checked against the iOS simulator SDK: the app delegate, the lock, the mask of each choice.
   3. Off changes nothing: the delegate's answer with no lock is the three orientations Info.plist declares (Info.plist is
@@ -66,7 +67,10 @@ else:
                             str(t / "Main.swift"), str(APP / "BCDOrientation.swift")], capture_output=True, text=True)
         check("the choice and the rule compile on the host", r.returncode == 0, r.stderr)
         if r.returncode == 0:
-            r = subprocess.run([str(t / "run")], capture_output=True, text=True)
+            # Select by target, never by inspecting the strings being tested.
+            # The original BCD 1023 tree contains the English choice set.
+            target = ["--gladios"] if (R / "app/GLaDiOS").is_dir() else []
+            r = subprocess.run([str(t / "run"), *target], capture_output=True, text=True)
             print(r.stdout, end="")
             check("the choice and the rule behave", r.returncode == 0, r.stdout + r.stderr)
         sdk = subprocess.run(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"], capture_output=True, text=True).stdout.strip()

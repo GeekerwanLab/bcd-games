@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-28 for GLaDiOS. Verify both the original and the adapted foldable layouts.
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Portions copyright 2026 Henrique Rocha (iqui27): the iPhone Duo tabletop pose, from thebcd69/bcd-games pull request #31; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // The foldable-iPhone gate, the inner display's shape and the scene-size tracker, compiled on the host by
@@ -68,6 +69,17 @@ func check(_ what: String, _ ok: Bool, _ detail: String = "") {
         BCDDuoPageOwner.end()
         check("the active page cleans up exactly once", handoff == ["first closed", "next closed"])
 
+        #if GLADIOS_FOLD_TEST
+        var contacts = DeckTouchGate<Int>()
+        check("two live fingers are counted independently", contacts.begin(1) && contacts.begin(2) && contacts.accepted == [1, 2])
+        check("a lifted or foreign finger cannot remove a different contact",
+              contacts.finish(1) && !contacts.finish(1) && !contacts.finish(3) && contacts.accepted == [2])
+        check("pad takeover revokes existing fingers and blocks newcomers",
+              contacts.setLocked(true) && contacts.accepted.isEmpty && !contacts.begin(3))
+        check("unlocking accepts a new gesture without reviving the old one",
+              !contacts.setLocked(false) && !contacts.finish(2) && !contacts.finish(3) && contacts.begin(4) && contacts.accepted == [4])
+        #endif
+
         // ---------------------------------------------------------------- the tabletop pose (thebcd69/bcd-games#31)
         let screenBounds = CGRect(x: 0, y: 0, width: 440, height: 956)
         let fold = CGRect(x: 0, y: 470, width: 440, height: 16)
@@ -116,20 +128,66 @@ func check(_ what: String, _ ok: Bool, _ detail: String = "") {
         check("the two displays have nearly one shape (1.422 and 1.455: 2.3% apart)", abs(ResolutionChoices.aspect(inner) / ResolutionChoices.aspect(outer) - 1) < 0.025,
               "\(ResolutionChoices.aspect(inner)) \(ResolutionChoices.aspect(outer))")
         let d = ResolutionChoices.defaultSize(for: inner)
+        #if GLADIOS_FOLD_TEST
+        // Physical pixel and memory policy supersedes BCD's fixed 720p budget.
+        // Pin the expected dimensions independently, including both RAM boundaries.
+        let memory = ProcessInfo.processInfo.physicalMemory
+        let tier = memory > 0 && memory < (5 << 30) ? 0 : memory >= (11 << 30) ? 2 : 1
+        let defaults = ["1010x710", "1280x900", "1334x938"]
+        check("the inner panel's default follows the host memory tier", "\(d.w)x\(d.h)" == defaults[tier], "\(d)")
+        #else
         check("a new entry's default Resolution is 1152x808 (1280x720's pixel count in the inner display's shape)", d == (1152, 808), "\(d)")
+        #endif
         check("... it fills the inner display and is within 2.5% of the outer's shape", ResolutionChoices.fills(d.w, d.h, screen: inner)
               && abs(Double(d.w) / Double(d.h) / ResolutionChoices.aspect(outer) - 1) < 0.025)
         let groups = ResolutionChoices.groups(for: inner)
         let own = groups[0].choices.map(\.value)
+        #if GLADIOS_FOLD_TEST
+        let expected = ["936x656", defaults[tier]] + (tier == 0 ? ["1024x720"] : []) + ["1720x1208", "2670x1878"]
+        check("the inner panel offers light, default, optional 720 lines, high and native in order", own == expected, "\(own)")
+        check("a separate 720-line choice appears only for the low-memory default",
+              ResolutionChoices.screen720(for: inner).map { "\($0.w)x\($0.h)" } == (tier == 0 ? "1024x720" : nil))
+        #else
         check("the screen-shaped choices are light, default, about 1080p and native", own == ["936x656", "1152x808", "1720x1208", "2670x1878"], "\(own)")
+        check("no 720-lines special case: the default already has more than 720 lines", ResolutionChoices.screen720(for: inner) == nil)
+        #endif
         check("the 16:9 sizes say bars above and below, the 4:3 sizes bars at the sides", groups.map(\.title).contains { $0.contains("16:9") && $0.contains("bars above and below") }
               && groups.map(\.title).contains { $0.contains("4:3") && $0.contains("bars at the sides") }, groups.map(\.title).joined(separator: " | "))
-        check("no 720-lines special case: the default already has more than 720 lines", ResolutionChoices.screen720(for: inner) == nil)
         // The screens the app has known until now are not touched by any of this.
         let ipad = ResolutionChoices.Screen(points: CGSize(width: 1180, height: 820), pixels: CGSize(width: 2360, height: 1640))
         let phone = ResolutionChoices.Screen(points: CGSize(width: 956, height: 440), pixels: CGSize(width: 2868, height: 1320))
+        #if GLADIOS_FOLD_TEST
+        let panels = [(inner, defaults), (outer, ["1022x702", "1048x720", "1048x720"]),
+                      (ipad, ["1016x706", "1180x820", "1180x820"]), (phone, ["1248x574", "1564x720", "1564x720"])]
+        for (screen, modes) in panels {
+            let value = ResolutionChoices.defaultSize(for: screen)
+            check("the default on \(screen.pixels) uses physical pixels", "\(value.w)x\(value.h)" == modes[tier], "\(value)")
+            let rotated = CGSize(width: screen.pixels.height, height: screen.pixels.width)
+            for (bytes, expectedTier) in [(UInt64(0), 1), ((5 << 30) - 1, 0), (5 << 30, 1), ((11 << 30) - 1, 1), (11 << 30, 2)] {
+                check("both orientations of \(screen.pixels) choose \(modes[expectedTier]) at \(bytes) bytes",
+                      [screen.pixels, rotated].allSatisfy { DeckDisplayPolicy.recommended($0, memory: bytes).value == modes[expectedTier] })
+            }
+        }
+
+        // Actual DeckMetrics from the non-native shell. The keyboard can
+        // shorten a portrait window without moving its tabs into the header.
+        let landscape = DeckMetrics(width: 678, height: 466, accessibility: false, inset: 64)
+        check("the outer display uses the compact header within the safe width",
+              landscape.compact && !landscape.upright && landscape.narrow && landscape.margin == 72)
+        for height: CGFloat in [678, 320] {
+            let metrics = DeckMetrics(width: 466, height: height, accessibility: false)
+            check("outer portrait keeps its bottom tabs at height \(height)", metrics.upright && !metrics.compact)
+        }
+        let unfolded = DeckMetrics(width: 890, height: 626, accessibility: false)
+        check("unfolding restores the wider header", !unfolded.narrow && !unfolded.upright && !unfolded.compact)
+        check("safe insets and large text can require bottom tabs",
+              DeckMetrics(width: 700, height: 626, accessibility: false, inset: 64).upright
+              && DeckMetrics(width: 744, height: 900, accessibility: true).upright
+              && !DeckMetrics(width: 744, height: 900, accessibility: false).upright)
+        #else
         check("an 11-inch iPad and a 19.5:9 iPhone keep their defaults", ResolutionChoices.defaultSize(for: ipad) == (1152, 800)
               && ResolutionChoices.defaultSize(for: phone) == (1408, 648))
+        #endif
 
         // ---------------------------------------------------------------- the iPad layout's minimum width
         check("the iPad layout needs 700 pt", BCDFoldableLayout.padMinimumWidth == 700)
