@@ -38,6 +38,13 @@ final class SteamWorkshopModel: ObservableObject {
     @Published private(set) var jobs: [UInt64: Job] = [:]
     private var queue: [SteamWorkshopItem] = []
     private var worker: Task<Void, Never>?
+    private var removalsInFlight = 0
+
+    // Modified 2026-12-28 for GLaDiOS. Failed rows outlive work; stopped rows can disappear before it ends.
+    var hasStorageWork: Bool {
+        current != nil || !queue.isEmpty || removalsInFlight > 0
+    }
+
     /// Subscribe and unsubscribe calls in flight.
     @Published private(set) var changing = Set<UInt64>()
 
@@ -175,6 +182,8 @@ final class SteamWorkshopModel: ObservableObject {
     /// Deletes an item's files and its record entry.
     func remove(_ item: SteamWorkshopItem, appID: UInt32) async {
         guard let steamApps = steamApps(appID) else { return }
+        removalsInFlight += 1
+        defer { removalsInFlight -= 1 }
         cancel(item.id)
         do {
             try await Task.detached(priority: .userInitiated) {

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 Jfishin, 125hz
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
+// Modified 2026-12-28 for GLaDiOS. Check Workshop storage work independently of displayed jobs.
 // Modified by BCD (thebcd69), 2026-12-03: preserve download order and manual pauses across a background expiration.
 // Modified by BCD (thebcd69), 2026-12-04: read-only achievements and an idle check for local mod imports.
 // Portions copyright 2026 NevesHenry: cdnRotationEnabled, taken from https://github.com/willfaust/Madeira (pull request #620, commit ffd0ae51), November 2026.
@@ -860,7 +861,7 @@ final class SteamOwnedLibrary: ObservableObject {
     private var deleting: Set<Int> = []
     var hasStorageWork: Bool {
         hasActiveDownload || !cloudBusy.isEmpty || !deleting.isEmpty || cloud.values.contains { $0.phase == .checking }
-            || !SteamWorkshopModel.shared.jobs.isEmpty   // BCD: a Workshop item downloading or being removed
+            || SteamWorkshopModel.shared.hasStorageWork
     }
     /// Cancelling a download can remove its row before the worker has stopped writing files.
     var hasLocalModConflict: Bool {
