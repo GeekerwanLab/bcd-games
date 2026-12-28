@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-28 for GLaDiOS. Check snapshot ownership before and after the download handoff.
 """A paused first-time Steam install survives closing BCD (b4625bdb; owner's report, 2026-10-20).
 
 Source checks (no Steam): the downloader saves progress.json next to the journals, never creates the
@@ -27,8 +28,31 @@ save = dd[dd.index("static func saveSnapshot("):]
 save = save[:save.index("\n    }\n")]
 check("the snapshot is written without creating the folder", "createDirectory" not in save and
       "data.write(to: journalDir.appendingPathComponent(snapshotName), options: .atomic)" in save)
-check("saved every 2 s and when the install stops (defer)", "now.timeIntervalSince(lastSnapshot) >= 2" in dd and
-      "defer { Self.saveSnapshot(state, journalDir: journalDir) }" in dd)
+
+
+def downloader_body(name):
+    start = dd.index("func " + name + "(")
+    body = dd[start:dd.index("\n    }\n", start)]
+    code = " ".join(line.partition("//")[0] for line in body.splitlines())
+    return " ".join(code.split())
+
+
+# A pause before the chunk writer starts must save the install's state. Once the
+# writer takes over, the outer defer must not overwrite its newer progress.
+before, handoff, after = downloader_body("install").partition("chunkWriterOwnsSnapshot = true")
+writer = downloader_body("downloadPlansChunks")
+check("install saves before handoff and on early exit",
+      "Self.saveSnapshot(state, journalDir: journalDir) let lastSnapshot = Date()" in before and
+      "var chunkWriterOwnsSnapshot = false defer { if !chunkWriterOwnsSnapshot { "
+      "Self.saveSnapshot(state, journalDir: journalDir) } }" in before)
+check("only the chunk writer owns the final snapshot after handoff",
+      handoff and after.lstrip().startswith("let finalState = try await Self.downloadPlansChunks(") and
+      "chunkWriterOwnsSnapshot =" not in after and "saveSnapshot(" not in after and
+      "var state = initialState defer { saveSnapshot(state, journalDir: journalDir) }" in writer)
+check("the writer saves current progress every 2 s",
+      "var lastSnapshot = initialSnapshot" in writer and
+      "if now.timeIntervalSince(lastSnapshot) >= 2 { lastSnapshot = now "
+      "saveSnapshot(state, journalDir: journalDir) }" in writer)
 part = dd[dd.index("static func partialDownloads("):]
 part = part[:part.index("\n    }\n")]
 check("only folders with a journal count; done bytes never exceed the total",
