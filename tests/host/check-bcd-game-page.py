@@ -4,6 +4,7 @@
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 # Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 # Modified 2026-12-27 for GLaDiOS: check the integrated views, link the page dependencies and fix the test decimal separator.
+# Modified 2026-12-28 for GLaDiOS. Compile the history labels with the real store helpers.
 """BCD's game page (app/Madeira/BCDGamePage.swift; docs/BCD-UI-ARCHITECTURE.md).
 
 Checks:
@@ -405,7 +406,8 @@ else:
         core = [DECK / "Core" / (name + ".swift") for name in
                 ("DeckCatalog", "DeckCollections", "DeckMacGame", "DeckMacBundle", "DeckMacJIT", "DeckMacPacks")]
         (t / "Rules.swift").write_text(page[:page.index("import UIKit")] + page[start:end])
-        (t / "Main.swift").write_text(TEST)
+        labels = block((VIEWS / "DeckKit.swift").read_text(), "struct DeckHistoryDates {")
+        (t / "Main.swift").write_text(TEST + "\n" + labels + "\n")
         r = subprocess.run(["xcrun", "swiftc", "-j", "1", "-num-threads", "1", "-parse-as-library", "-swift-version", "5",
                             "-o", t / "rules", APP / "BCDStore.swift", APP / "BCDGameDLC.swift", integration / "DeckHub.swift",
                             *core, t / "Badges.swift", t / "Rules.swift", t / "Main.swift"],
