@@ -17,6 +17,7 @@ import Foundation
 // already (a restore finds the way back blocked and says so), or write a link with an absolute path (the container's path changes
 // when the app is reinstalled; the link is relative to Documents, so it keeps working).
 
+// Modified 2026-12-28 for GLaDiOS. Preserve another game's active save when restoring a shared root.
 enum BCDSaveRedirect {
     /// One redirected folder.
     struct Record: Codable, Equatable {
@@ -190,6 +191,14 @@ enum BCDSaveRedirect {
         if let attributes {
             guard (attributes[.type] as? FileAttributeType) == .typeSymbolicLink else {
                 throw Failure(text: "游戏已在原位置创建了新文件夹。两个文件夹均保持原样，请先在「文件」中移动或移除其中一个。")
+            }
+            // After a prefix reset, two games can have separate saves for the same root.
+            let others = list.filter { $0.place != record.place && $0.root.lowercased() == record.root.lowercased() }
+            if !others.isEmpty {
+                let active = try fm.destinationOfSymbolicLink(atPath: target.path)
+                if others.contains(where: {
+                    active == relativePath(from: target, to: folder.appendingPathComponent($0.place, isDirectory: true))
+                }) { throw CocoaError(.fileWriteFileExists) }
             }
             try fm.removeItem(at: target)   // the link only
         } else {
