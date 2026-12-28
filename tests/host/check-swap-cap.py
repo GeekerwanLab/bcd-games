@@ -106,6 +106,16 @@ size_t ios_jit_pool_size_global = 0x20000000;
 uintptr_t ios_jit_low_rx_global, ios_jit_low_rw_global;
 size_t ios_jit_low_size_global;
 static size_t jit_pool_offset, ios_jit_tail_reserved;
+/* The HUD in the core now accounts for two JIT holes and an optional image slot.
+ * The test layout has no gaps. Keep the production cursor calculations. */
+static size_t ios_jit_hole_off, ios_jit_hole_end, ios_jit_hole_off_eff, ios_jit_hole_end_eff;
+static size_t ios_jit_hole2_off, ios_jit_hole2_end, ios_pool_big_size;
+static int ios_pool_big_taken;
+static size_t ios_pool_hole_between( size_t total, size_t head, size_t tail, size_t hole_off, size_t hole_end )
+''' + body_of(virt, 'static size_t ios_pool_hole_between(') + r'''
+static size_t ios_pool_holes_between( size_t total, size_t head, size_t tail, size_t h1_off, size_t h1_end,
+                                      size_t h2_off, size_t h2_end )
+''' + body_of(virt, 'static size_t ios_pool_holes_between(') + r'''
 static int ios_jit_low_overlaps( uintptr_t a, size_t size )
 ''' + body_of(virt, 'static int ios_jit_low_overlaps(') + r'''
 static int get_unix_prot( unsigned char v )

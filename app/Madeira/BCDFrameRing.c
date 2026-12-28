@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Separate visibility from the raw present counter. */
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
@@ -94,9 +95,11 @@ static inline uint32_t bucket_middle_us(uint32_t b) {
     return 100000u + (b - BCD_FR_FINE_BUCKETS) * 5000u + 2500u;
 }
 
-void bcd_frame_ring_push_at(uint64_t t) {
+static void deck_frame_record(uint64_t t, int hidden) {
     uint64_t slot = atomic_fetch_add_explicit(&g_head, 1, memory_order_relaxed);
-    atomic_store_explicit(&g_ring[slot & RING_MASK], t, memory_order_relaxed);
+    // Zero already means "skip this slot" to HUD/trace readers. Keep the raw count,
+    // session histogram and watchdog timestamps for every Present, visible or not.
+    atomic_store_explicit(&g_ring[slot & RING_MASK], hidden ? 0 : t, memory_order_relaxed);
     atomic_store_explicit(&g_newest, t, memory_order_relaxed);
     if (atomic_load_explicit(&g_first, memory_order_relaxed) == 0) {
         uint64_t none = 0;
@@ -123,10 +126,18 @@ void bcd_frame_ring_push_at(uint64_t t) {
     atomic_fetch_add_explicit(&g_hist[bucket_for(us)], 1, memory_order_relaxed);
 }
 
-void bcd_frame_ring_push(void) {
-    bcd_frame_ring_push_at(bcd_frame_now_ticks());
+void bcd_frame_ring_push_at(uint64_t t) {
+    deck_frame_record(t, 0);
+}
+
+__attribute__((visibility("hidden"))) void deck_frame_ring_push_guest(int hidden) {
+    deck_frame_record(bcd_frame_now_ticks(), hidden);
     // Paused (the in-game menu): this frame is on its way to the screen; the next one waits until the game is resumed (BCDPauseGate.c).
     bcd_pause_gate_pass();
+}
+
+void bcd_frame_ring_push(void) {
+    deck_frame_ring_push_guest(0);
 }
 
 void bcd_frame_forget_last(void) {

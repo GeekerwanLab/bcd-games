@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Resolve the selected Steam translator set. LGPL-2.1-or-later. */
 /* Portions copyright 2026 Russell Barton: code taken from https://github.com/thebcd69/bcd-games (pull request #46 by rbarton124)
  * under LGPL-2.1-or-later and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md. */
 /*
@@ -1762,6 +1763,20 @@ static NTSTATUS open_builtin_pe_file( const char *name, OBJECT_ATTRIBUTES *attr,
 }
 
 
+#ifdef WINE_IOS
+/* The host tests the complete bundle before selecting the per-game kit.
+ * Keep the normal built-in and Unix library searches for every other name. */
+static int ios_rdr2_fex_builtin( const char *name, const char *dir )
+{
+    extern int gladios_rdr2_fex_active(void) __attribute__((weak_import));
+    if (strncmp( name, "/xtajit", 7 )) return 0;
+    if (!((!strcmp( dir, "/arm64ec-windows" ) &&
+           (!strcmp( name, "/xtajit64.dll" ) || !strcmp( name, "/xtajit64-avx.dll" ))) ||
+          (!strcmp( dir, "/aarch64-windows" ) && !strcmp( name, "/xtajit.dll" )))) return 0;
+    return gladios_rdr2_fex_active && gladios_rdr2_fex_active();
+}
+#endif
+
 /***********************************************************************
  *           find_builtin_dll
  */
@@ -1799,6 +1814,9 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
     }
     maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-windows") + sizeof(".so");
 
+#ifdef WINE_IOS
+    maxlen += sizeof("/RDR2FEX") - 1;
+#endif
     if (!(file = malloc( maxlen ))) return STATUS_NO_MEMORY;
 
     pos = maxlen - len - sizeof(".so");
@@ -1850,6 +1868,18 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
     {
         ptr = file + pos;
         ptr = prepend( ptr, pe_dir, strlen(pe_dir) );
+#ifdef WINE_IOS
+        if (!i && dll_paths[i] == dll_dir && ios_rdr2_fex_builtin( file + pos, pe_dir ))
+        {
+            /* WINEDLLPATH can repeat the same bundle. A failure must not
+             * silently load one module from the default translator set. */
+            ptr = prepend( ptr, "/RDR2FEX", sizeof("/RDR2FEX") - 1 );
+            ptr = prepend( ptr, dll_dir, strlen(dll_dir) );
+            status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info, limit_low, limit_high,
+                                           load_machine, prefer_native, offset );
+            goto done;
+        }
+#endif
         ptr = prepend( ptr, dll_paths[i], strlen(dll_paths[i]) );
         status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info, limit_low, limit_high,
                                        load_machine, prefer_native, offset );

@@ -1,3 +1,4 @@
+# Modified 2026-12-28 for GLaDiOS. Exclude local DNS refusal from the Steam crash-upload timeout hint.
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
@@ -10791,6 +10792,8 @@ RULES = [
         # auto-tune has no failure to act on); from build 652 the line env.MADEIRA_DNS_REFUSE_CRASH = 1 in the game's own settings makes the host
         # name fail at once (tools/patch-wine-dns-refuse-crash.py).
         "all": [s("[dns] madeira-bcd begin", "crash.steampowered.com"), s("[srv-conn-done] dport=443", "err=60", count=2)],
+        # An immediate DNS refusal cannot cause a later HTTPS connect timeout.
+        "none": [s("[dns] madeira-bcd refused", '"crash.steampowered.com"')],
         "reason": "Steam's crash-report server (crash.steampowered.com) could not be reached on this network, and the start waited about two and "
                   "a half minutes for it twice. The game itself is fine. From build 674 BCD skips that wait by itself; on builds 652 to 673 the "
                   "line env.MADEIRA_DNS_REFUSE_CRASH = 1 in this game's own settings does.",

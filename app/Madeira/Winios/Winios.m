@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Track visible game frames and optional focus recovery. */
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 /* Portions copyright 2026 alantangok, 125hz and Jelly-RayTian: code taken from https://github.com/willfaust/Madeira (pull requests #243 and #400; commits abca30a and 9806664)
  * under GPL-3.0-or-later and modified for BCD in October and November 2026. See THIRD-PARTY-NOTICES.md. */
@@ -39,6 +40,7 @@
  * including it here keeps both sides' definitions the same. */
 #include "Winios.h"
 #include "DeckStackWatch.h"
+#include "../../../build/madeira_cfg.h"
 #include "DeckPadChange.h"
 #include "VulkanLayerGeometry.h"   /* madeira-bcd (Windows Vulkan) */
 #include "WiniosCursor.h"
@@ -813,7 +815,11 @@ static uint64_t winios_winlist_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+#include "DeckRDRFocus.h"
+static void deck_focus_click(uint64_t session, uint64_t start, int x, int y);
+
 void winios_windows_set_wanted(int on) {
+    deck_focus_cancel();
     atomic_store(&g_winlist_wanted, on ? 1 : 0);
     if (!on) {
         pthread_mutex_lock(&g_winlist_lock);
@@ -835,17 +841,33 @@ int winios_windows_copy(struct winios_listed_window *out, int max) {
 }
 
 void winios_windows_command(unsigned long long hwnd, int kind) {
+    deck_focus_cancel();
     atomic_store(&g_wincmd_ns, winios_winlist_now_ns());
     atomic_store(&g_wincmd_kind, kind);
     atomic_store(&g_wincmd_hwnd, (uintptr_t)hwnd);
 }
 
 /* The Wine threads' side (driver_ios.c, ios_window_menu_poll). */
-int winios_windows_wanted(void) { return atomic_load_explicit(&g_winlist_wanted, memory_order_relaxed); }
+int winios_windows_wanted(void) {
+    return atomic_load_explicit(&g_winlist_wanted, memory_order_relaxed) ||
+           atomic_load_explicit(&deck_focus_state, memory_order_relaxed);
+}
 
-int winios_windows_take_refresh(void) { return atomic_exchange(&g_winlist_request, 0); }
+int winios_windows_take_refresh(void) {
+    deck_focus_scan = 0;
+    if (atomic_load(&g_winlist_wanted)) return atomic_exchange(&g_winlist_request, 0);
+    return atomic_load(&deck_focus_state) == DECK_CLICK && deck_focus_take();
+}
 
 void winios_windows_publish(const struct winios_listed_window *list, int n) {
+    if (deck_focus_scan) {
+        pthread_mutex_lock(&g_winlist_lock);
+        if (deck_focus_valid_locked(deck_focus_scan, DECK_SURVEY))
+            atomic_store(&deck_focus_state, deck_focus_match(list, n) ? DECK_FRONT : 0);
+        deck_focus_scan = 0;
+        pthread_mutex_unlock(&g_winlist_lock);
+        return;
+    }
     if (n < 0) n = 0;
     if (n > WINIOS_WINLIST_MAX) n = WINIOS_WINLIST_MAX;
     pthread_mutex_lock(&g_winlist_lock);
@@ -856,6 +878,8 @@ void winios_windows_publish(const struct winios_listed_window *list, int n) {
 
 /* The pending command, or 0 when there is none or it is older than 3 s (then it is dropped). */
 int winios_windows_peek_command(unsigned long long *hwnd, int *kind) {
+    deck_focus_offer = 0;
+    if (!atomic_load(&g_winlist_wanted)) return deck_focus_peek(hwnd, kind);
     uintptr_t h = atomic_load(&g_wincmd_hwnd);
     if (!h) return 0;
     if (winios_winlist_now_ns() - atomic_load(&g_wincmd_ns) > 3000000000ull) {
@@ -869,11 +893,13 @@ int winios_windows_peek_command(unsigned long long *hwnd, int *kind) {
 
 /* One thread wins the command; the others find it gone. */
 int winios_windows_consume_command(unsigned long long hwnd) {
+    if (deck_focus_offer) return deck_focus_consume(hwnd);
     uintptr_t h = (uintptr_t)hwnd;
     return atomic_compare_exchange_strong(&g_wincmd_hwnd, &h, 0) ? 1 : 0;
 }
 
 void winios_pDestroyWindow(HWND hwnd) {
+    deck_focus_cancel();
     deck_nfs_destroy(hwnd);
     WLOG("pDestroyWindow hwnd=%p", hwnd);
     uintptr_t pending = (uintptr_t)hwnd;
@@ -1076,17 +1102,26 @@ int winios_pointer_map_apply(int *x, int *y) {
 }
 
 static void winios_q_push_ev(unsigned int type, int x, int y, unsigned int flags, unsigned int data) {
+    uint64_t session = type == WINIOS_EV_MOUSE && (flags & MOUSEEVENTF_LEFTDOWN)
+        ? atomic_load_explicit(&deck_focus_session, memory_order_relaxed) : 0;
+    uint64_t start = (session & 1) ? winios_winlist_now_ns() : 0;
     /* [ptr-map]: every absolute move, press or release (finger, pointer, Pencil, touch trackpad) passes here */
     if (type == WINIOS_EV_MOUSE && (flags & MOUSEEVENTF_ABSOLUTE)) (void)winios_pointer_map_apply(&x, &y);
     pthread_mutex_lock(&g_input_q.lock);
     unsigned int next = (g_input_q.head + 1) % WINIOS_RING_SIZE;
-    if (next != g_input_q.tail) {
+    int posted = next != g_input_q.tail;
+    if (posted) {
         g_input_q.buf[g_input_q.head] = (winios_input_event_t){type, x, y, flags, data};
         g_input_q.head = next;
     }
     /* If buffer is full we drop the oldest event by simply not advancing —
      * better than blocking the UI thread on a Wine event drain. */
     pthread_mutex_unlock(&g_input_q.lock);
+    if ((session & 1) && session == atomic_load(&deck_focus_session)) {
+        deck_focus_cancel();
+        if (posted && (flags & ~MOUSEEVENTF_MOVE) == (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_ABSOLUTE))
+            deck_focus_click(session, start, x, y);
+    }
 }
 
 static void winios_game_cursor_touch(int x, int y);   /* cursor section, below */
@@ -1477,7 +1512,26 @@ void winios_set_picture_window(void *window) {
  * the session ended, so the library hides it then and shows it again for the
  * next session. Returns 1 when there was a view to change. */
 static int g_compositor_backgrounded;
+
+// Only the UI thread reads the compositor. Use the same mapped desktop
+// coordinates as the accepted press. Never invent a point for relative input.
+static void deck_focus_click(uint64_t session, uint64_t start, int x, int y) {
+    if (!(session & 1) || !NSThread.isMainThread || deck_focus_menu() || g_comp_game ||
+        !g_compositor_view.window || g_compositor_view.hidden ||
+        __atomic_load_n(&g_compositor_backgrounded, __ATOMIC_ACQUIRE)) return;
+    uintptr_t game = 0;
+    for (NSNumber *key in g_metal_layers) {
+        CALayer *layer = g_layers[key], *metal = g_metal_layers[key];
+        if (!layer || !g_client_rects[key] || layer.hidden || metal.hidden || metal.superlayer != layer ||
+            !CGRectContainsPoint(g_client_rects[key].CGRectValue, CGPointMake(x, y))) continue;
+        if (game) return;
+        game = (uintptr_t)key.unsignedLongLongValue;
+    }
+    if (game) deck_focus_arm(session, start, game, x, y);
+}
+
 void winios_compositor_set_backgrounded(int backgrounded) {
+    if (backgrounded) deck_focus_cancel();
     __atomic_store_n(&g_compositor_backgrounded, backgrounded != 0, __ATOMIC_RELEASE);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_compositor_view) {
@@ -1492,6 +1546,7 @@ void winios_compositor_set_backgrounded(int backgrounded) {
 }
 
 int winios_compositor_set_hidden(int hidden) {
+    if (hidden) deck_focus_cancel();
     if (!g_compositor_view) return 0;
     if (g_comp_game) {   /* an ended game session's windows go away */
         if (!hidden) return 0;
@@ -1701,9 +1756,27 @@ void winios_note_game_metal_hwnd(void *hwnd) {
     });
 }
 
+/* Re-evaluate once per launch. Match DeckSteamRuntime.accepts; no file reads on Present. */
+static int deck_trace_consume_hidden(void *opaque);
+static void deck_trace_configure(void) {
+    const char *v;
+    int enable = (v = getenv("MADEIRA_STEAM_HOST_APPID")) && !strcmp(v, "1174180") &&
+        (v = getenv("MADEIRA_DOCK_SESSION")) && !strcmp(v, "1") &&
+        (v = getenv("MADEIRA_STEAM_HOST_LAUNCH")) && !strcmp(v, "1") &&
+        (v = getenv("MADEIRA_EXE")) && !strcmp(v, "explorer.exe") &&
+        (!(v = getenv("MADEIRA_DOCK_INSTALLS_SESSION")) || strcmp(v, "1")) &&
+        madeira_cfg_bool("rdr2-visible-frames", 0);
+    extern void deck_trace_set_filter(int (*filter)(void *)) __attribute__((weak_import));
+    if (!deck_trace_set_filter) return;
+    deck_trace_set_filter(enable ? deck_trace_consume_hidden : NULL);
+    if (enable) fprintf(stderr, "[frame-trace] Steam RDR2: omit hidden window samples from HUD/CSV\n");
+}
+
 /* Called at every Wine session start (WineProcessBridge): a game session
  * starts with no overlay windows and no known Metal windows. */
 void winios_session_reset(void) {
+    deck_focus_reset();
+    deck_trace_configure();
     deck_nfs_reset();
     winios_swapchain_hwnds_reset();   /* [swap-win]: HWND values of the last session mean nothing now */
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2055,12 +2128,16 @@ static unsigned long long winios_hidden_present_interval_ns(void) {
 @interface MadeiraWindowMetalLayer : CAMetalLayer
 @property (nonatomic) uintptr_t madeiraHwnd;
 - (void)madeiraSetWindowHidden:(BOOL)hidden;
+- (BOOL)deckTraceHidden;
 @end
 
 @implementation MadeiraWindowMetalLayer {
     int _windowHidden;                /* __atomic: set on the main thread, read on DXMT's */
     unsigned long long _lastDrawableNs;
     int _firstDrawableSaid;           /* __atomic: the [metal-hud] line below was written */
+}
+- (BOOL)deckTraceHidden {
+    return __atomic_load_n(&_windowHidden, __ATOMIC_RELAXED) != 0;
 }
 - (void)madeiraSetWindowHidden:(BOOL)hidden {
     __atomic_store_n(&_windowHidden, hidden ? 1 : 0, __ATOMIC_RELAXED);
@@ -2101,6 +2178,24 @@ static unsigned long long winios_hidden_present_interval_ns(void) {
     return frame;
 }
 @end
+
+/* WineMetal supplies the object being presented, or the layer for a RAW skip.
+ * Never inspect UIView/CALayer visibility off the main thread, retain the
+ * layer across the pause gate, or guess a drawable by thread. Fail open. */
+static BOOL deck_trace_window_hidden(__unsafe_unretained id layer) {
+    return [layer isKindOfClass:[MadeiraWindowMetalLayer class]] &&
+           [(MadeiraWindowMetalLayer *)layer deckTraceHidden];
+}
+static int deck_trace_consume_hidden(void *opaque) {
+    extern void deck_frame_ring_push_guest(int hidden);
+    __unsafe_unretained id source = (__bridge id)opaque;
+    BOOL hidden = [source respondsToSelector:@selector(layer)]
+        ? deck_trace_window_hidden([(id<CAMetalDrawable>)source layer])
+        : deck_trace_window_hidden(source);
+    if (!hidden) return 0;
+    deck_frame_ring_push_guest(1);
+    return 1;
+}
 
 /* madeira-bcd: ONE METAL HUD LAYER (opt-in). Apple's Metal Performance HUD
  * (Settings › Developer › Graphics HUD) is drawn per CAMetalLayer that
@@ -2287,6 +2382,7 @@ CAMetalLayer *winios_vulkan_layer_for_hwnd(void *hwnd) {
 /* Parent show/hide: update existing child layers on the same queue as frames.
  * A hidden child retains its surface and Metal layer for a later parent show. */
 void winios_window_visibility(HWND hwnd, int visible) {
+    deck_focus_cancel();
     dispatch_async(dispatch_get_main_queue(), ^{
         CALayer *l = g_layers[@((uintptr_t)hwnd)];
         if (!l) return;
@@ -2313,6 +2409,7 @@ void winios_window_visibility(HWND hwnd, int visible) {
  * All Wine queries happened on the caller's Wine thread, not this queue. */
 void winios_window_geometry(HWND hwnd, int x, int y, int w, int h,
                             int cx, int cy, int cw, int ch) {
+    deck_focus_cancel();
     dispatch_async(dispatch_get_main_queue(), ^{
         NSNumber *key = @((uintptr_t)hwnd);
         CALayer *l = g_layers[key];
@@ -2337,6 +2434,7 @@ void winios_window_geometry(HWND hwnd, int x, int y, int w, int h,
  * x/y/w/h = visible rect, cx/cy/cw/ch = client rect, screen desktop pixels. */
 void winios_window_frame(HWND hwnd, int x, int y, int w, int h, int visible,
                          int cx, int cy, int cw, int ch) {
+    deck_focus_cancel();
     /* Here, not in the block below: the census asks win32u about the window,
      * which needs this Wine thread. No-op unless the app turned it on. */
     winios_census_note_frame(hwnd, x, y, w, h, visible);
