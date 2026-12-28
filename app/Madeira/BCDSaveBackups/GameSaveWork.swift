@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-28 for GLaDiOS. Preserve the save index across read and write failures.
 
 import Foundation
 
@@ -32,27 +33,52 @@ enum GameSaveStore {
         return base.appendingPathComponent("game-saves.json")
     }()
 
-    private static func load() -> [String: GameSaveRecord] {
-        if let cache { return cache }
-        let loaded = (try? JSONDecoder().decode([String: GameSaveRecord].self, from: Data(contentsOf: fileURL))) ?? [:]
+    private static func load(forWrite: Bool = false) throws -> [String: GameSaveRecord] {
+        // Recheck an empty cache before the first write in case the file reappeared.
+        if let cache, !forWrite || !cache.isEmpty { return cache }
+        let loaded: [String: GameSaveRecord]
+        do { loaded = try JSONDecoder().decode([String: GameSaveRecord].self, from: Data(contentsOf: fileURL)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { loaded = [:] }
         cache = loaded
         return loaded
     }
 
     static func record(_ key: String) -> GameSaveRecord {
         lock.lock(); defer { lock.unlock() }
-        return load()[key] ?? GameSaveRecord()
+        return (try? load()[key]) ?? GameSaveRecord()
+    }
+
+    private static func commit(_ all: [String: GameSaveRecord], retryWrite: Bool = false) throws {
+        let data = try JSONEncoder().encode(all)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func write() throws { try data.write(to: fileURL, options: .atomic) }
+        do { try write() }
+        catch where retryWrite { try write() }
+        cache = all
     }
 
     static func update(_ key: String, _ edit: (inout GameSaveRecord) -> Void) {
+        try? updateChecked(key, edit)
+    }
+
+    static func updateChecked(_ key: String, _ edit: (inout GameSaveRecord) -> Void) throws {
         lock.lock(); defer { lock.unlock() }
-        var all = load()
+        var all = try load(forWrite: true)
         var record = all[key] ?? GameSaveRecord()
         edit(&record)
         all[key] = record == GameSaveRecord() ? nil : record
-        cache = all
-        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(all) { try? data.write(to: fileURL, options: .atomic) }
+        try commit(all)
+    }
+
+    static func rekey(from old: String, to new: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        var all = try load(forWrite: true)
+        guard let source = all[old], source != GameSaveRecord(),
+              (all[new] ?? GameSaveRecord()) == GameSaveRecord() else { return }
+        all[new] = source
+        all[old] = nil
+        // Keep the old two-write path's second chance without publishing a partial move.
+        try commit(all, retryWrite: true)
     }
 
     /// The game's last session, from its start to its end.
@@ -80,8 +106,19 @@ enum GameSaveWork {
         if scan.truncated { GameSaveBackups.log("[saves] \(title): the game's folders hold more than \(scanLimit) entries; BCD looked at the first ones only") }
         let learned = GameSaveRules.roots(changed: scan.files, users: users, install: install, source: .played)
         var record = GameSaveStore.record(key)
-        let roots = GameSaveRules.merge(record.roots, GameSaveRules.merge(learned, cloud))
-        if roots != record.roots { GameSaveStore.update(key) { $0.roots = roots } }
+        let discovered = GameSaveRules.merge(learned, cloud)
+        let roots = GameSaveRules.merge(record.roots, discovered)
+        var retryFrom: [GameSaveRoot]?
+        if roots != record.roots {
+            do {
+                try GameSaveStore.updateChecked(key) { current in
+                    if current.roots == record.roots { current.roots = roots }
+                    else if record.roots.allSatisfy(current.roots.contains) {
+                        current.roots = GameSaveRules.merge(current.roots, discovered)
+                    }
+                }
+            } catch { retryFrom = record.roots }
+        }
         func say(_ text: String) -> String {
             let line = "[saves] \(title): \(text)"
             GameSaveBackups.log(line)
@@ -94,7 +131,12 @@ enum GameSaveWork {
         if signature == record.signature, !files.files.isEmpty { return say("the saves have not changed since the last backup") }
         do {
             let made = try GameSaveBackups.backUp(title: title, roots: roots, drive: drive, kind: .automatic, into: root, maxFiles: maxFiles)
-            GameSaveStore.update(key) { $0.signature = signature; $0.lastBackup = Date() }
+            GameSaveStore.update(key) {
+                // Retry the first write only if no one edited the roots during the backup.
+                if let retryFrom, $0.roots == retryFrom { $0.roots = roots }
+                $0.signature = signature
+                $0.lastBackup = Date()
+            }
             GameSaveBackups.rotate(title: title, keep: record.keep, in: root)
             return say("automatic backup of \(made.files) files (\(made.bytes) bytes)")
         } catch {

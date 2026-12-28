@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-28 for GLaDiOS. Report unsuccessful changes to the save index.
 
 import Foundation
 
@@ -54,14 +55,16 @@ extension BCDGamePageLive {
         switch setting {
         case BCDGameSaves.auto:
             let on = value == "1"
-            GameSaveStore.update(key) { $0.automatic = on }
+            do { try GameSaveStore.updateChecked(key) { $0.automatic = on } }
+            catch { say(game, setting, error.localizedDescription); return true }
             say(game, setting, on ? "On. After a session in which the game changed its saves, GLaDiOS makes an Automatic backup." : "Off.")
         case BCDGameSaves.now:
             run(game, setting, working: "Packing the saves…") { [self] in try await manualBackup(entry) }
         case BCDGameSaves.find:
             run(game, setting, working: "Looking at the files the game changed…") { [self] in try await findSaves(entry) }
         case BCDGameSaves.forget:
-            GameSaveStore.update(key) { $0.roots = []; $0.signature = nil }
+            do { try GameSaveStore.updateChecked(key) { $0.roots = []; $0.signature = nil } }
+            catch { say(game, setting, error.localizedDescription); return true }
             say(game, setting, "Forgotten. GLaDiOS looks again after the game's next session.")
         case let id where BCDGameSaves.backupName(ofRestore: id) != nil:
             let name = BCDGameSaves.backupName(ofRestore: id) ?? ""
@@ -123,7 +126,15 @@ extension BCDGamePageLive {
         let made = try await Task.detached(priority: .userInitiated) {
             try GameSaveBackups.backUp(title: title, roots: roots, drive: drive, kind: .manual)
         }.value
-        GameSaveStore.update(key) { $0.roots = roots }
+        if roots != record.roots {
+            GameSaveStore.update(key) { current in
+                // A player can forget the known folders while packing the backup.
+                if current.roots == record.roots { current.roots = roots }
+                else if record.roots.allSatisfy(current.roots.contains) {
+                    current.roots = GameSaveRules.merge(current.roots, cloud)
+                }
+            }
+        }
         return "Backed up \(made.files) file\(made.files == 1 ? "" : "s") (\(BCDFormat.bytes(made.bytes)))."
     }
 
@@ -140,10 +151,14 @@ extension BCDGamePageLive {
             let during = scan.files.filter { $0.modified <= session.end.timeIntervalSince1970 + 30 }
             return GameSaveRules.roots(changed: during, users: users, install: install, source: .played)
         }.value
-        let record = GameSaveStore.record(key)
-        let roots = GameSaveRules.merge(record.roots, GameSaveRules.merge(found, cloud))
-        GameSaveStore.update(key) { $0.roots = roots }
-        let added = roots.count - record.roots.count
+        let discovered = GameSaveRules.merge(found, cloud)
+        var roots: [GameSaveRoot] = []
+        var added = 0
+        try GameSaveStore.updateChecked(key) { record in
+            roots = GameSaveRules.merge(record.roots, discovered)
+            added = roots.count - record.roots.count
+            record.roots = roots
+        }
         if roots.isEmpty {
             return "GLaDiOS found no files this game changed in its last session. Save in the game before you close it, then try again."
         }
