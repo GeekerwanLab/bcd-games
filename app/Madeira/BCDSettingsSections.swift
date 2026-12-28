@@ -9,6 +9,8 @@
 // Portions copyright 2026 GeekerwanLab: clean-room UIKit folder picker (BCDFolderPicker and chooseExternalFolder),
 // licensed under GPL-3.0-or-later with the Madeira Converter Exception (see LICENSE-EXCEPTION.md).
 
+// Modified 2026-12-28 for GLaDiOS to release each exported save archive after sharing.
+
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -1012,12 +1014,36 @@ extension BCDStorageBackend {
     }
 }
 
+/// SwiftUI can clear the sheet binding before dismissal. The activity keeps
+/// its own archive alive and releases it once, even if the name is reused.
+@MainActor private final class BCDBackupShare: Identifiable {
+    let url: URL
+    private var discard: (@MainActor @Sendable () -> Void)?
+
+    init(url: URL, discard: @escaping @MainActor @Sendable (URL) -> Void) {
+        self.url = url
+        self.discard = { discard(url) }
+    }
+
+    func finish() {
+        let action = discard
+        discard = nil
+        action?()
+    }
+
+    // A presentation can be torn down without an activity completion.
+    deinit {
+        if let discard { Task { @MainActor in discard() } }
+    }
+}
+
 struct BCDStorageSettings<Backend: BCDStorageBackend>: View {
     @ObservedObject var backend: Backend
     @EnvironmentObject private var store: BCDStore
     @EnvironmentObject private var model: BCDSettingsModel
     @Environment(\.bcdLayout) private var layout
-    @State private var backup: BCDShareItems?
+    @State private var backup: BCDBackupShare?
+    @State private var backupRequest: UUID?
     @State private var choosingBackup = false
 
     var body: some View {
@@ -1040,7 +1066,19 @@ struct BCDStorageSettings<Backend: BCDStorageBackend>: View {
                 BCDSettingsActionRow(id: BCDSettingsID.control(.storage, "backup"),
                                      title: backend.savesBusy ? "Working…" : "Back up every save",
                                      note: backend.savesMessage, symbol: "externaldrive.badge.icloud", enabled: !backend.savesBusy) {
-                    backend.backupSaves { url in if let url { backup = BCDShareItems(urls: [url]) } }
+                    guard !backend.savesBusy, backupRequest == nil, backup == nil else { return }
+                    let request = UUID()
+                    backupRequest = request
+                    backend.backupSaves { url in
+                        guard backupRequest == request else {
+                            if let url { backend.discardBackup(url) }
+                            return
+                        }
+                        backupRequest = nil
+                        if let url {
+                            backup = BCDBackupShare(url: url) { [backend] in backend.discardBackup($0) }
+                        }
+                    }
                 }
                 BCDSettingsActionRow(id: BCDSettingsID.control(.storage, "restore"), title: "Restore from a backup",
                                      symbol: "arrow.uturn.backward.circle", enabled: !backend.savesBusy) { choosingBackup = true }
@@ -1048,9 +1086,10 @@ struct BCDStorageSettings<Backend: BCDStorageBackend>: View {
             // The share sheet and the restore importer are attached to this group, not to the page: SwiftUI does not present a
             // .fileImporter that sits below another .fileImporter (the Windows prefix group's, below the page, never opened),
             // so none of the page's importers may be an ancestor of another.
-            .sheet(item: $backup, onDismiss: { backup.map { $0.urls.forEach(backend.discardBackup) } }) {
-                BCDShareSheet(items: $0.urls)
+            .sheet(item: $backup) { share in
+                BCDShareSheet(items: [share.url]) { share.finish() }
             }
+            .onDisappear { backupRequest = nil }
             .fileImporter(isPresented: $choosingBackup, allowedContentTypes: [.zip]) { result in
                 guard case .success(let url) = result else { return }
                 model.ask(BCDSettingsConfirm(title: "Restore the saves in \(url.lastPathComponent)?",
@@ -1809,8 +1848,24 @@ struct BCDShareItems: Identifiable {
 /// The system's share sheet.
 struct BCDShareSheet: UIViewControllerRepresentable {
     let items: [URL]
+    typealias Coordinator = (@MainActor @Sendable () -> Void)?
+    var onComplete: Coordinator = nil
+
+    // Swiping the sheet away can skip UIKit's activity completion. The
+    // coordinator belongs to this presentation, even after the binding clears.
+    func makeCoordinator() -> Coordinator { onComplete }
+    static func dismantleUIViewController(_ controller: UIActivityViewController, coordinator: Coordinator) {
+        coordinator?()
+    }
+
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let onComplete {
+            controller.completionWithItemsHandler = { _, _, _, _ in
+                Task { @MainActor in onComplete() }
+            }
+        }
+        return controller
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

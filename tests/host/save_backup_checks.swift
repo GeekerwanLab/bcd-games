@@ -2,6 +2,7 @@
 // Copyright (c) 2026 GeekerwanLab
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
 // Modified 2026-12-27 for GLaDiOS to check empty exports and the ZIP64 entry count marker.
+// Modified 2026-12-28 for GLaDiOS to check Settings save sharing and cleanup.
 // Run with python3 tests/host/check-save-backup.py --require-swift
 
 import Foundation
@@ -62,6 +63,9 @@ for round in 0..<24 {
     check(try fm.contentsOfDirectory(atPath: output.path).isEmpty, "no unclaimed files")
 }
 print("PASS: simultaneous exports and independent share cleanup")
+
+try await checkSharing()
+print("PASS: Settings share, cancel, teardown, late delivery and URL reuse")
 
 let prior = try SaveBackup.backup()
 check(prior.url.lastPathComponent == "GLaDiOS-saves-2026-12-27_12-34.zip", "minute stamp")
@@ -226,3 +230,116 @@ let full = try SaveZipReader(url: limitURL)
 check(full.entries.count == 65_535, "ZIP64 count")
 check(full.entries.last?.name == "users/Test/Documents/65535", "last save retained")
 print("PASS: ZIP64 count marker, last save retained and extra entry rejected")
+
+// The activity can outlive the sheet binding. Hold the actual completion
+// separately to replay late and repeated delivery after another export.
+@propertyWrapper final class State<Value> {
+    var wrappedValue: Value
+    init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
+}
+@MainActor protocol UIViewControllerRepresentable {
+    typealias Context = Void
+}
+@MainActor final class UIActivityViewController {
+    let items: [URL]
+    var completionWithItemsHandler: ((String?, Bool, [Any]?, Error?) -> Void)?
+    init(activityItems: [URL], applicationActivities: [Any]?) { items = activityItems }
+}
+@MainActor private final class ShareBackend {
+    var savesBusy = false
+    var pending = [(URL?) -> Void]()
+    var removed = [URL]()
+    var signal: CheckedContinuation<Void, Never>?
+    func backupSaves(_ done: @escaping (URL?) -> Void) { pending.append(done) }
+    func discardBackup(_ url: URL) {
+        removed.append(url)
+        Storage.discardBackup(url)
+        signal?.resume()
+        signal = nil
+    }
+    func waitForDiscard(_ action: () -> Void) async {
+        await withCheckedContinuation { signal = $0; action() }
+    }
+}
+
+@MainActor private func checkSharing() async throws {
+    let page = SettingsHost(), backend = page.backend
+    backend.savesBusy = true
+    page.tap()
+    check(backend.pending.isEmpty, "busy backend ignores a stale tap")
+    backend.savesBusy = false
+    page.tap()
+    page.tap()
+    check(backend.pending.count == 1, "repeated taps before delivery start only one export")
+    backend.pending.removeFirst()(nil)
+    check(page.backup == nil && backend.removed.isEmpty, "failed backup publishes nothing")
+    for success in [false, true] {
+        page.tap()
+        let url = try SaveBackup.backup().url
+        let other = try SaveBackup.backup().url
+        let data = try Data(contentsOf: other)
+        backend.pending.removeFirst()(url)
+        let share = page.backup!
+        let sheet = page.sheet(share)
+        let controller = sheet.makeUIViewController(context: ())
+        let coordinator = sheet.makeCoordinator()
+        page.tap()
+        check(backend.pending.isEmpty, "do not replace an active sheet")
+        let finish = controller.completionWithItemsHandler!
+        page.backup = nil
+        check(controller.items == [url], "only this export enters the activity")
+        check(try Data(contentsOf: url) == data, "binding cleared before activity completion")
+        let n = backend.removed.count
+        await backend.waitForDiscard { finish(nil, success, nil, nil) }
+        check(backend.removed.count == n + 1 && backend.removed.last == url, "one discard per activity")
+        check(!fm.fileExists(atPath: url.path), "finished or cancelled export removed")
+        check(try Data(contentsOf: other) == data, "parallel export preserved")
+
+        let next = try SaveBackup.backup().url
+        check(next == url, "next export reuses the minute stamp")
+        page.tap()
+        backend.pending.removeFirst()(next)
+        BCDShareSheet.dismantleUIViewController(controller, coordinator: coordinator)
+        check(try Data(contentsOf: next) == data, "late close cannot remove the next export")
+        await backend.waitForDiscard { page.backup = nil }
+        check(backend.removed.count == n + 2, "abandoned presentation releases its archive")
+
+        // UIKit may skip the activity completion for an interactive dismissal.
+        // Keep the controller and sheet alive while the host dismantles them.
+        page.tap()
+        let swipe = try SaveBackup.backup().url
+        backend.pending.removeFirst()(swipe)
+        let interactive = page.sheet(page.backup!)
+        let activity = interactive.makeUIViewController(context: ())
+        let owner = interactive.makeCoordinator()
+        page.backup = nil
+        check(try Data(contentsOf: swipe) == data, "swipe in progress")
+        BCDShareSheet.dismantleUIViewController(activity, coordinator: owner)
+        check(!fm.fileExists(atPath: swipe.path), "swipe cleanup without activity completion")
+        BCDShareSheet.dismantleUIViewController(activity, coordinator: owner)
+        check(backend.removed.count == n + 3, "repeated dismantle is harmless")
+
+        let logs = BCDShareSheet(items: [other])
+        check(logs.makeCoordinator() == nil && logs.makeUIViewController(context: ()).completionWithItemsHandler == nil,
+              "log sharing installs no cleanup")
+        try fm.removeItem(at: other)
+    }
+
+    page.tap()
+    page.leave()
+    let abandoned = try SaveBackup.backup().url
+    backend.pending.removeFirst()(abandoned)
+    check(page.backup == nil && !fm.fileExists(atPath: abandoned.path), "late delivery to a closed page")
+
+    page.tap()
+    page.leave()
+    page.tap()
+    let late = try SaveBackup.backup().url, current = try SaveBackup.backup().url
+    backend.pending.removeLast()(current)
+    backend.pending.removeFirst()(late)
+    check(page.backup?.url == current && !fm.fileExists(atPath: late.path), "late result after leaving")
+    check(try SaveZipReader(url: current).entries.count == 3, "current export remains readable")
+    page.backup?.finish()
+    check(try fm.contentsOfDirectory(atPath: output.path).isEmpty, "no ZIP left after sharing")
+    check(try Data(contentsOf: file(first)) == Data(first.utf8), "original save preserved")
+}
