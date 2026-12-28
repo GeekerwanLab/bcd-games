@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+# Modified 2026-12-28 for GLaDiOS. Verify both the original and the adapted foldable layouts.
 # Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 # Modified by BCD on 2026-12-03 to protect touch selection in the expanded system sidebar.
 """Experimental support for the foldable iPhone, iPhone Duo (BCDFoldable.swift, BCDFoldableLive.swift, BCDFoldableSettings.swift).
@@ -19,7 +20,7 @@ could be run on the device (Xcode 26.3 has no simulator of it) and the identifie
      Settings page. Nothing else in app/ names a BCDFoldable type.
   4. The engine side only follows: it reads the window and the scene, re-frames the control window, refreshes the layer (the
      rotation path), logs. It asks UIKit for no orientation or geometry, reads no UIScreen.main, ends and pauses nothing.
-  5. Info.plist and the device families are as they were; the Xcode project builds the three files; the preview build leaves
+  5. Info.plist and the device families are as they were; the Xcode project builds the four files; the preview build leaves
      the engine side out; no "Madeira" in what a person reads; the workflow runs this check.
 tests/host/check-bcd-foldable.py [--require-swift]
 """
@@ -34,6 +35,8 @@ from pathlib import Path
 
 R = Path(__file__).resolve().parents[2]
 APP = R / "app/Madeira"
+DECK = R / "app/GLaDiOS"
+gladios = DECK.is_dir()
 ap = argparse.ArgumentParser()
 ap.add_argument("--require-swift", action="store_true")
 args = ap.parse_args()
@@ -62,8 +65,19 @@ else:
     with tempfile.TemporaryDirectory(prefix="bcd-foldable-") as t:
         t = Path(t)
         (t / "Main.swift").write_text((Path(__file__).resolve().parent / "bcd_foldable_checks.swift").read_text())
+        extra = []
+        if gladios:
+            # Compile the actual window geometry without pulling in the SwiftUI
+            # environment or substituting test implementations for the game.
+            kit = (DECK / "App/Views/DeckKit.swift").read_text()
+            metrics = re.search(r"^struct DeckMetrics: Equatable \{.*?^\}", kit, re.M | re.S)
+            check("the current window metrics are available to the host", metrics is not None)
+            if metrics:
+                (t / "Metrics.swift").write_text("import Foundation\n" + metrics.group() + "\n")
+            extra = ["-D", "GLADIOS_FOLD_TEST", str(DECK / "Core/DeckDisplayPolicy.swift"),
+                     str(DECK / "Core/DeckStick.swift"), str(t / "Metrics.swift")]
         r = subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-swift-version", "5", "-o", str(t / "run"), str(t / "Main.swift"),
-                            str(APP / "BCDFoldable.swift"), str(APP / "GuestDisplay.swift")], capture_output=True, text=True)
+                            str(APP / "BCDFoldable.swift"), str(APP / "GuestDisplay.swift"), *extra], capture_output=True, text=True)
         check("the gate, the display shape and the tracker compile on the host", r.returncode == 0, r.stderr)
         if r.returncode == 0:
             r = subprocess.run([str(t / "run")], capture_output=True, text=True)
@@ -108,10 +122,11 @@ check("the tabletop pose reads the fold only behind the gate (model and experime
 pbx = (R / "app/Madeira.xcodeproj/project.pbxproj").read_text()
 check("the build setting turns BCD_SDK_IOS27_1 on only for an iPhone OS 27 SDK (Debug and Release)",
       pbx.count('"SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos27.*]" = "$(inherited)') == 2 and pbx.count("BCD_SDK_IOS27_1") == 2)
+title = "GLaDiOS" if gladios else "BCD"
 check("the scene follower stays on the shared session content and native navigation is Duo-only",
       content.count(".modifier(BCDFoldableWatch())") == 1
       and "if BCDDuoFeatures.active {\n            appChrome(rootContent)" in content
-      and 'NavigationStack {\n                appChrome(rootContent\n                    .navigationTitle("BCD")' in content)
+      and 'NavigationStack {\n                appChrome(rootContent\n                    .navigationTitle("' + title + '")' in content)
 display = (APP / "GuestDisplay.swift").read_text()
 check("the Resolution screen's hook is the first line of its UIKit branch, nil off the gate, and the old reading follows it untouched",
       re.search(r"#if canImport\(UIKit\)\n        if let inner = BCDFoldable\.innerScreen \{ return Screen\(points: inner\.points, pixels: inner\.pixels\) \}[^\n]*\n"
@@ -136,9 +151,24 @@ check("the touchpad starts only behind the gate, in the tabletop pose, with the 
       "guard BCDFoldable.active, let below = FoldTabletop.shared.bottom, let w = window, let t = touches.first else { return false }" in pad_fn
       and "guard mine.count == touches.count," in pad_fn
       and "BCDTabletopTouchpad.owns(t.location(in: w), below: below, on: BCDTabletopTouchpad.on) else { return false }" in pad_fn)
-check("only a touchpad gesture counts its own fingers; every other gesture counts every touch as before",
-      "let all = padGesture ? (event?.touches(for: self) ?? []) : (event?.allTouches ?? [])" in content)
-handlers = {ph: content[content.index(f"override func touches{ph}("):] for ph in ("Began", "Moved", "Ended", "Cancelled")}
+handlers = {ph: content.partition(f"override func touches{ph}(")[2].partition("\n    }")[0] for ph in ("Began", "Moved", "Ended", "Cancelled")}
+if gladios:
+    # The virtual pad can take over an existing gesture. Neither an overlay
+    # finger nor a revoked or swallowed contact may count as a pad finger.
+    active = content.partition("private func activeTouches(")[2].partition("\n    }")[0]
+    check("only active, accepted and unsuppressed fingers on the game view count, including on the pad",
+          "let all = event?.touches(for: self) ?? []" in active and "allTouches" not in active
+          and "return all.filter {" in active and "$0.phase != .ended && $0.phase != .cancelled &&" in active
+          and "deckContacts.accepted.contains(ObjectIdentifier($0)) && !tmgSwallowed.contains(ObjectIdentifier($0))" in active)
+    check("every phase passes through the contact gate before the optional pointer filter",
+          all(f"guard let touches = deckFilter(touches, .{ph.lower()}) else {{ return }}"
+              in body.partition(f"tmgFilter(touches, .{ph.lower()})")[0] for ph, body in handlers.items())
+          and "case .began: return deckContacts.begin(id)" in content
+          and "case .ended, .cancelled: return deckContacts.finish(id)" in content
+          and "guard deckContacts.setLocked(lock) else { return }" in content)
+else:
+    check("only a touchpad gesture counts its own fingers; every other gesture counts every touch as before",
+          "let all = padGesture ? (event?.touches(for: self) ?? []) : (event?.allTouches ?? [])" in content)
 check("each touch handler passes a touchpad gesture by the touch-to-mouse gate, Tap to click and Windows touch, to the trackpad path",
       all(f"guard let touches = pad ? touches : tmgFilter(touches, .{ph.lower()}) else {{ return }}" in handlers[ph][:1300]
           and "&& !pad && !onTV {" in handlers[ph][:1300] and "guard pad || onTV || desktopMode || !InputSettings.shared.directTouch else {" in handlers[ph][:1300]
@@ -217,32 +247,70 @@ check("no Madeira in what a person reads", "Madeira" not in strings)
 # to "Update" and leaves the controller's name out; a bar that fits is the bar it always was (the inner display, pixel for
 # pixel in the simulator, 2026-11-20).
 fe = (APP / "BCDFrontEnd.swift").read_text()
-arcade_rail = fe.split("private var rail: some View {", 1)[1].split("private func button(_ item: BCDDuoTab)", 1)[0]
-check("Arcade centers the four navigation controls on either axis",
+arcade_rail = fe.partition("private var rail: some View {")[2].partition("private func button(_ item: BCDDuoTab)")[0]
+check("Arcade centers all navigation controls on either axis",
       "ForEach(BCDDuoTab.allCases)" in arcade_rail and "alignment: .center" in arcade_rail
       and "HStackLayout" in arcade_rail and "VStackLayout" in arcade_rail
       and "Spacer(" not in arcade_rail and 'Text("BCD")' not in arcade_rail)
 check("the root tap recognizer only handles a handoff from the controller outside gameplay",
       ".simultaneousGesture(TapGesture().onEnded { focus.touched() }, isEnabled: focus.controllerActive && !store.inGame)" in fe)
-check("the top bar measures itself and the screen under it",
-      ".onGeometryChange(for: CGFloat.self) { $0.size.width } action: { topBarWidth = $0; fitTopBar() }" in fe
-      and ".onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shellWidth = $0; fitTopBar() }" in fe)
-check("only a bar wider than the screen goes tight, and it comes back once the screen is as wide as it needed",
-      "if topBarWidth > shellWidth + 0.5 { topBarNeeds = topBarWidth }" in fe and "} else if shellWidth >= topBarNeeds {\n            topBarNeeds = 0" in fe
-      and "private var topBarTight: Bool { topBarNeeds > 0 && shellWidth < topBarNeeds }" in fe)
-check("what the bar holds re-measures it (a controller, JIT, the Downloads badge)",
-      all(f".onChange(of: {k}) {{ _, _ in topBarNeeds = 0 }}" in fe for k in ("focus.controllerActive", "store.system.jit", "store.downloads.isEmpty")))
-check("tight: the short update chip, no memory chip, no controller name; the upright phone's title bar is never tight",
-      "statusChips(tight: topBarTight)" in fe and "statusChips(tight: false)" in fe
-      and "statusChips(tight: Bool)" in fe
-      and "BCDUpdateChip(compact: (layout == .phonePortrait && system.jit != .on) || tight)" in fe
-      and "if layout != .phonePortrait, !tight, let name = system.controllerName" in fe
-      and "if layout == .pad && !tight { memoryChip }" in fe)
-arcade_bar = fe[fe.index("private var editionStatusBar:"):fe.index("private func editionShoulder(")]
-check("Arcade wraps whole status items to the trailing edge and shows both JIT and Memory on phones",
-      "BCDArcadeFlow(trailing: true, gap: 8)" in fe
-      and "jitChip" in arcade_bar and "memoryChip" in arcade_bar
-      and "memoryLimitBytes" in fe and "if layout" not in arcade_bar)
+if gladios:
+    # GLaDiOS replaces the fixed top bar for non-Duo navigation. Its header
+    # and tabs react directly to geometry; native Duo still uses the rail above.
+    root = (DECK / "App/Views/DeckRoot.swift").read_text()
+    header = (DECK / "App/Views/DeckHeader.swift").read_text()
+    check("only an enabled Duo gets native navigation, other devices use the GLaDiOS shell",
+          re.search(r"if BCDDuoFeatures\.active \{\s*BCDDuoFrontEnd\(store: store, tab: tab, focus: focus\)"
+                    r"\s*\} else \{\s*DeckRoot\(store: store, initial: tab, suppliedFocus: focus\)", fe) is not None)
+    check("the header uses the live window, horizontal safe insets and accessibility size",
+          "GeometryReader { geo in" in root and "let safe = geo.safeAreaInsets" in root
+          and "DeckMetrics(width:geo.size.width + safe.leading + safe.trailing," in root
+          and "height:geo.size.height,accessibility:typeSize.isAccessibilitySize," in root
+          and "inset:max(safe.leading,safe.trailing),safeTop:safe.top)" in root
+          and ".environment(\\.deck,metrics)" in root and ".overlay(alignment:.top) { DeckHeader() }" in root)
+    check("the narrow landscape header keeps three 44-point actions and hides the name and system status",
+          "if !m.narrow || m.upright {" in header and 'Text(verbatim:"GLaDiOS")' in header
+          and "let side: CGFloat = 44" in header and header.count("size:side)") == 3
+          and all(f'.accessibilityIdentifier("deck.{key}")' in header for key in ("search", "quick", "settings"))
+          and "let width = m.width - 2*m.margin" in header
+          and re.search(r"if width >= 990 && !m.accessibility && !m.compact \{\s*DeckSystem\(\)", header) is not None)
+    check("tabs switch their width and controller hints dynamically and keep the download count accessible",
+          "m.width-2*m.margin >= 785 && !m.compact" in header
+          and "let close = !wide && !footer" in header and "if footer || !close {" in header
+          and "m.width-2*m.margin >= 1090 || ((m.width-2*m.margin) >= 875 && (m.width-2*m.margin) < 990)" in header
+          and header.count("if !footer && focus.controllerActive && shoulders") == 2
+          and "if tab == .downloads && !store.downloads.isEmpty {" in header
+          and ".accessibilityValue(Text(verbatim:tab == .downloads && !store.downloads.isEmpty ?" in header
+          and "store.downloads.count" in header)
+    check("upright tabs use the bottom edge and the full window width, without duplicating the header tabs",
+          "if !m.upright { DeckTabs(footer:false) }" in header
+          and re.search(r"if m.upright \{\s*DeckTabs\(footer:true\)", root) is not None
+          and ".ignoresSafeArea(.container,edges:[.horizontal,.top])" in root
+          and ".ignoresSafeArea(edges:.bottom)" in root and "maxWidth:footer ? .infinity : nil" in header)
+    status = fe.partition("private var arcadeStatus: some View {")[2].partition("private var jitStatus:")[0]
+    check("Duo Arcade wraps whole JIT and Memory labels outside the toolbar even on phones",
+          "BCDArcadeFlow(trailing: true, gap: 8)" in fe and "jitStatus" in status and "memoryLimitBytes" in status
+          and status.count(".fixedSize()") == 2 and "if layout" not in status)
+else:
+    check("the top bar measures itself and the screen under it",
+          ".onGeometryChange(for: CGFloat.self) { $0.size.width } action: { topBarWidth = $0; fitTopBar() }" in fe
+          and ".onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shellWidth = $0; fitTopBar() }" in fe)
+    check("only a bar wider than the screen goes tight, and it comes back once the screen is as wide as it needed",
+          "if topBarWidth > shellWidth + 0.5 { topBarNeeds = topBarWidth }" in fe and "} else if shellWidth >= topBarNeeds {\n            topBarNeeds = 0" in fe
+          and "private var topBarTight: Bool { topBarNeeds > 0 && shellWidth < topBarNeeds }" in fe)
+    check("what the bar holds re-measures it (a controller, JIT, the Downloads badge)",
+          all(f".onChange(of: {k}) {{ _, _ in topBarNeeds = 0 }}" in fe for k in ("focus.controllerActive", "store.system.jit", "store.downloads.isEmpty")))
+    check("tight: the short update chip, no memory chip, no controller name; the upright phone's title bar is never tight",
+          "statusChips(tight: topBarTight)" in fe and "statusChips(tight: false)" in fe
+          and "statusChips(tight: Bool)" in fe
+          and "BCDUpdateChip(compact: (layout == .phonePortrait && system.jit != .on) || tight)" in fe
+          and "if layout != .phonePortrait, !tight, let name = system.controllerName" in fe
+          and "if layout == .pad && !tight { memoryChip }" in fe)
+    arcade_bar = fe.partition("private var editionStatusBar:")[2].partition("private func editionShoulder(")[0]
+    check("Arcade wraps whole status items to the trailing edge and shows both JIT and Memory on phones",
+          "BCDArcadeFlow(trailing: true, gap: 8)" in fe
+          and "jitChip" in arcade_bar and "memoryChip" in arcade_bar
+          and "memoryLimitBytes" in fe and "if layout" not in arcade_bar)
 check("on Duo both Arcade status labels get intrinsic space outside the native action toolbar",
       "BCDArcadeFlow(trailing: true, gap: 8) {\n                            arcadeStatus" in fe
       and "jitStatus.labelStyle(.titleAndIcon).fixedSize()" in fe
@@ -250,9 +318,10 @@ check("on Duo both Arcade status labels get intrinsic space outside the native a
 check("the Duo interface's update chip sits outside the system's shared glass on iOS 26 (it could hardly be read there)",
       "ToolbarItem(placement: .primaryAction) {\n                        BCDUpdateChip { settingsSection = .updates; settingsRequest += 1; select(.settings) }\n                    }\n                    .sharedBackgroundVisibility(.hidden)" in fe
       and "if #available(iOS 26.0, *) {" in fe)
-check("upright, the tab bar's ground and line reach both sides; an iPhone without side insets is unchanged",
-      ".ignoresSafeArea(edges: [.bottom, .leading, .trailing])" in fe
-      and ".overlay(alignment: .top) { Rectangle().fill(BCDStyle.stroke).frame(height: 1) }\n                .ignoresSafeArea" in fe)
+if not gladios:
+    check("upright, the tab bar's ground and line reach both sides; an iPhone without side insets is unchanged",
+          ".ignoresSafeArea(edges: [.bottom, .leading, .trailing])" in fe
+          and ".overlay(alignment: .top) { Rectangle().fill(BCDStyle.stroke).frame(height: 1) }\n                .ignoresSafeArea" in fe)
 check("Issue #97: Duo outer portrait docks the Arcade rail inside the wide vertical system strip with overflow scroll",
       "dockInSystemStrip" in fe
       and "shown && !horizontal && metrics.height > metrics.width && sideInset >= 64" in fe

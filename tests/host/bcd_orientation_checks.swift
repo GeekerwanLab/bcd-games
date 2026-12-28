@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Modified 2026-12-28 for GLaDiOS. Check the complete orientation copy for each source tree.
 // The screen orientation lock's choice and rule, compiled on the host by tests/host/check-bcd-orientation.py with
 // app/Madeira/BCDOrientation.swift (its UIKit part is left out on the Mac).
 
@@ -29,9 +30,20 @@ func check(_ what: String, _ ok: Bool, _ detail: String = "") {
         check("a setting round-trips", BCDOrientationChoice.allCases.allSatisfy { BCDOrientationChoice(setting: $0.setting) == $0 })
         check("the choices offered are the four, follow-the-device first", BCDOrientationChoice.offered == [.free, .landscape, .landscapeCameraLeft, .landscapeCameraRight]
               && Set(BCDOrientationChoice.offered) == Set(BCDOrientationChoice.allCases))
-        check("the labels are short plain English and all different",
-              Set(BCDOrientationChoice.allCases.map(\.label)).count == 4 && BCDOrientationChoice.allCases.allSatisfy { $0.label.count <= 32 && !$0.label.contains("  ") }
-              && BCDOrientationChoice.free.label == "Follow the device" && BCDOrientationChoice.landscape.label == "Landscape")
+        // The GLaDiOS host carries the localized copy. The unmodified BCD
+        // host uses English. Compare both surfaces against complete literals.
+        let gladios = CommandLine.arguments.contains("--gladios")
+        let labels = gladios
+            ? ["跟随设备", "横屏", "横屏，摄像头在左侧", "横屏，摄像头在右侧"]
+            : ["Follow the device", "Landscape", "Landscape, camera on the left", "Landscape, camera on the right"]
+        let inherited = gladios
+            ? ["沿用全局设置 · 跟随设备", "沿用全局设置 · 横屏", "沿用全局设置 · 横屏，摄像头在左侧", "沿用全局设置 · 横屏，摄像头在右侧"]
+            : ["As in Settings: follow the device", "As in Settings: landscape",
+               "As in Settings: landscape, camera on the left", "As in Settings: landscape, camera on the right"]
+        let actual = BCDOrientationChoice.offered.map(\.label)
+        check("the labels are short, distinct and in the right order for this host",
+              actual == labels && Set(actual).count == 4 && actual.allSatisfy { $0.count <= 32 && !$0.contains("  ") },
+              actual.joined(separator: " | "))
 
         // The rule: the game's own choice first, else Settings', else the device's
         let words: [String?] = [nil, "", "off", "landscape", "landscape-camera-left", "landscape-camera-right", "junk"]
@@ -53,10 +65,14 @@ func check(_ what: String, _ ok: Bool, _ detail: String = "") {
 
         // The game page's list
         let none = BCDOrientationRules.gameChoices(global: nil)
-        check("the page's first choice follows Settings and says what Settings has", none.first?.value == "" && none.first?.label == "As in Settings: follow the device",
-              none.first.map { $0.label } ?? "")
-        check("... and names the landscape when Settings has it", BCDOrientationRules.gameChoices(global: "landscape").first?.label == "As in Settings: landscape"
-              && BCDOrientationRules.gameChoices(global: "landscape-camera-left").first?.label == "As in Settings: landscape, camera on the left")
+        for word in words {
+            let page = BCDOrientationRules.gameChoices(global: word)
+            let index = ["off", "landscape", "landscape-camera-left", "landscape-camera-right"].firstIndex(of: word ?? "") ?? 0
+            check("the inherited caption and the four labels match the global choice \(word ?? "nil")",
+                  page.first?.value == "" && page.first?.label == inherited[index]
+                  && page.dropFirst().map { $0.label } == labels
+                  && page.map { $0.value } == none.map { $0.value }, page.map { $0.label }.joined(separator: " | "))
+        }
         check("the rest are the four choices, by their words", none.dropFirst().map { $0.value } == ["off", "landscape", "landscape-camera-left", "landscape-camera-right"])
         check("the page's values are all distinct", Set(none.map { $0.value }).count == none.count)
 
