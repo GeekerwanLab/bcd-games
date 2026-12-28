@@ -36,3 +36,14 @@ Wine, FEX-Emu, and DXMT are maintained in `GeekerwanLab/wine`, `GeekerwanLab/fex
      and SHA-256-verify them on demand.
    - Scrubbed inherited upstream developer identifiers (`DEVELOPMENT_TEAM`) and local author
      paths from `app/Madeira.xcodeproj/project.pbxproj` and `tests/x64/build.sh`.
+
+## 2026-12-27 · Steam RDR2 service startup
+
+- The iOS Wine process host supplies missing host core count and feature probe
+  values to RockstarService.exe only in the Steam RDR2 service launch path.
+  The Wine changes in `build/ntdll-unix/process_ios.c` remain LGPL-2.1-or-later.
+- `app/Madeira/WineProcessBridge.m` resets the per-game inheritance option.
+  The new bridge change uses GPL-3.0-or-later with the Madeira Converter Exception.
+  All existing source notices and attributions remain in force.
+- The host regression in `tests/host/check-rdr2-service-env.py` covers the
+  request lifetime on success and failure without running the game.

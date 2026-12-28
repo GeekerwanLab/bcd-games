@@ -1894,6 +1894,42 @@ static WCHAR *ios_env_with( const WCHAR *env, const char *const *names, int coun
     return out;
 }
 
+/* The SCM constructs a fresh registry environment. In the Steam RDR2
+ * launch, give its service the same two FEX host facts as the launcher.
+ * Only use host-side Dock state. Ignore stale app IDs on other launches. */
+static WCHAR *ios_fex_service_env( const RTL_USER_PROCESS_PARAMETERS *parent,
+                                   const RTL_USER_PROCESS_PARAMETERS *child, ULONG *env_size )
+{
+    static const char *const keys[] = { "FEX_MADEIRA_HOST_CORES", "FEX_MADEIRA_HOSTPROBE" };
+    const char *value, *mode;
+    unsigned int offset, added;
+    SIZE_T len;
+    WCHAR *copy;
+
+    if (!child || child->ImagePathName.Length % sizeof(WCHAR) ||
+        !ios_image_name_is( child->ImagePathName.Buffer, child->ImagePathName.Length / sizeof(WCHAR),
+                            "rockstarservice.exe" ) ||
+        !parent || parent->ImagePathName.Length % sizeof(WCHAR) ||
+        !ios_image_name_is( parent->ImagePathName.Buffer, parent->ImagePathName.Length / sizeof(WCHAR),
+                            "services.exe" )) return NULL;
+
+    /* The app ID alone can outlive a Steam launch. Exclude standalone installers. */
+    if (!(value = getenv( "MADEIRA_STEAM_HOST_APPID" )) || strcmp( value, "1174180" ) ||
+        !(value = getenv( "MADEIRA_DOCK_SESSION" )) || strcmp( value, "1" ) ||
+        !(value = getenv( "MADEIRA_STEAM_HOST_LAUNCH" )) || strcmp( value, "1" ) ||
+        !(value = getenv( "MADEIRA_EXE" )) || strcmp( value, "explorer.exe" ) ||
+        ((value = getenv( "MADEIRA_DOCK_INSTALLS_SESSION" )) && !strcmp( value, "1" ))) return NULL;
+
+    mode = getenv( "MADEIRA_FEX_HOST_INHERIT" );
+    if (!mode) mode = "3";
+    if (mode[0] < '1' || mode[0] > '3' || mode[1]) return NULL;
+    offset = mode[0] == '2';
+    copy = ios_env_with( child->Environment, keys + offset, mode[0] == '3' ? 2 : 1, getenv, &len, &added );
+    if (copy) *env_size = len * sizeof(WCHAR);
+    dprintf( 2, "[fex-host] mode=%c added=%u\n", mode[0], added << offset );
+    return copy;
+}
+
 /* madeira-bcd: index of the first character after the LAST "--js-flags=" in
  * `extra` (env.MADEIRA_SC_CEF_FLAGS) that starts an argument, or -1. The memory
  * study of 2026-10-09 (467 log: V8's cage 167 MB dirty when RDR2.exe started)
@@ -3054,6 +3090,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     SERVER_START_REQ( new_process )
     {
+#ifdef WINE_IOS
+        WCHAR *service_env = ios_fex_service_env( NtCurrentTeb()->Peb->ProcessParameters, params, &env_size );
+#endif
         req->token          = wine_server_obj_handle( token );
         req->debug          = wine_server_obj_handle( debug );
         req->parent_process = wine_server_obj_handle( parent );
@@ -3068,13 +3107,20 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         wine_server_add_data( req, handles, handles_size );
         wine_server_add_data( req, jobs, jobs_size );
         wine_server_add_data( req, startup_info, startup_info_size );
-        wine_server_add_data( req, params->Environment, env_size );
+#ifdef WINE_IOS
+        if (service_env) wine_server_add_data( req, service_env, env_size );
+        else
+#endif
+            wine_server_add_data( req, params->Environment, env_size );
         if (!(status = wine_server_call( req )))
         {
             process_handle = wine_server_ptr_handle( reply->handle );
             id.UniqueProcess = ULongToHandle( reply->pid );
         }
         process_info = wine_server_ptr_handle( reply->info );
+#ifdef WINE_IOS
+        free( service_env );
+#endif
     }
     SERVER_END_REQ;
     close( socketfd[1] );

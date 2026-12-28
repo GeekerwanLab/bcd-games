@@ -4359,6 +4359,7 @@ static void wine_session_end(void)
     unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM");
     unsetenv("MADEIRA_CPU_COUNT"); unsetenv("DXMT_D9_ANISO_LIMIT");
     unsetenv("FEX_X87REDUCEDPRECISION");   /* ml1184 */
+    unsetenv("MADEIRA_FEX_HOST_INHERIT");
     unsetenv("MADEIRA_DINPUT_PAD");        /* ml1240 */
     unsetenv("MADEIRA_FEX_AVX"); unsetenv("MADEIRA_FRAMEGEN");   /* ml1184 */
     unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
