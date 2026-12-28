@@ -11,6 +11,7 @@
 // Portions copyright 2026 creeper4004: colour profiles and Settings > Appearance, from thebcd69/bcd-games pull request #27; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Modified 2026-12-27 for GLaDiOS: localize the launch check status and note separately.
 // Modified 2026-12-27 for GLaDiOS to report save omissions for both size and file count limits.
+// Modified 2026-12-28 for GLaDiOS. Bind the Stop question to the download that prompted it.
 
 // Modified 2026-12-27 for GLaDiOS. Offer only available save sources for a conflict.
 // Modified 2026-12-27 for GLaDiOS. Keep a pending decision tied to the comparison shown in Options.
@@ -1228,6 +1229,7 @@ struct BCDGameFact: Identifiable, Equatable {
 struct BCDGamePending: Equatable {
     var action: BCDGameAction
     var question: BCDGameQuestion
+    var stopTarget: BCDDownload.StopTarget?
     var cloudComparison: UUID?
     /// What the question's second yes does (`question.alternative` names it).
     var alternative: BCDGameAction? = nil
@@ -1399,6 +1401,10 @@ struct BCDGamePending: Equatable {
         }
         if let question = action.question(for: game, details: details) {
             var asked = BCDGamePending(action: action, question: question)
+            if case .cancelDownload = action, game.store == .steam {
+                guard let target = store?.stopTarget(for: game.id), target.store == game.store else { return }
+                asked.stopTarget = target
+            }
             if case .keepCloud = action { asked.cloudComparison = cloudComparison ?? details.cloudComparison }
             pending = asked
             return
@@ -1411,6 +1417,9 @@ struct BCDGamePending: Equatable {
         if asked.checking { checkTimeout?.cancel() }
         pending = nil
         if yes, let game {
+            if let target = asked.stopTarget {
+                guard target.store == game.store, store?.stopTarget(for: game.id) == target else { return }
+            }
             if let comparison = asked.cloudComparison {
                 // The page may not have received the backend's change notification yet.
                 reload()

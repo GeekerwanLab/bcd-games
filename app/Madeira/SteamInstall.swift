@@ -7,6 +7,7 @@
 // under GPL-3.0-or-later and modified for BCD in October and November 2026. See THIRD-PARTY-NOTICES.md.
 // Portions copyright 2026 Connor Gow, intraducine and David Brookes: code taken from https://github.com/willfaust/Madeira (pull request #464)
 // under GPL-3.0-or-later and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
+// Modified 2026-12-28 for GLaDiOS. Distinguish partial data from a committed install before cancelling.
 
 import Foundation
 
@@ -101,6 +102,23 @@ enum SteamInstallFiles {
         if appID == Int(DeckMacPacks.build.appID),
            let allocated = DeckMacStorage.allocated(state, apps: steamApps) { return allocated }
         return size
+    }
+
+    /// First installs normally have no record. For an existing one, use Dock's FullyInstalled
+    /// bit and keep the files if the record is ambiguous or belongs to another install.
+    static func canDiscardPartial(appID: Int, folderName: String, steamApps: URL) throws -> Bool {
+        let url = steamApps.appendingPathComponent("appmanifest_\(appID).acf")
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = attributes[.size] as? NSNumber, size.uint64Value <= 1 << 20,
+                  let state = record(appID: appID, steamApps: steamApps),
+                  state["installdir"]?.string?.caseInsensitiveCompare(folderName) == .orderedSame,
+                  let flags = state["StateFlags"]?.string.flatMap(UInt32.init) else { return false }
+            return flags & 4 == 0
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return true
+        }
     }
 
     /// Removes an app's install: its folder under `common`, its record, its

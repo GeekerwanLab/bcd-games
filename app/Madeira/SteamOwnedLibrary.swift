@@ -25,6 +25,7 @@
 // around Jfishin's Madeira Steam client (used with the author's permission,
 // see docs/STEAM_SIGNIN.md, "Provenance"); the integration with sign-in,
 // Madeira Dock and the library is 125hz's.
+// Modified 2026-12-28 for GLaDiOS. Protect completed Steam installs from a late Stop.
 
 import Combine
 import CryptoKit
@@ -338,6 +339,7 @@ final class SteamOwnedLibrary: ObservableObject {
         enum State: Equatable { case queued, active, paused, failed(String) }
         var state: State
         var progress = SteamDownloadProgress()
+        let transferID = UUID()
     }
     @Published private(set) var downloads: [Int: Download] = [:]
     private var queue: [Int] = []
@@ -1851,12 +1853,14 @@ final class SteamOwnedLibrary: ObservableObject {
         let target = ExternalInstallTarget.select(existing: targets[appID], installed: installed, requested: library, fallback: Self.installLibrary)
         guard SteamInstallPaths.isManaged(library: target) else { error = "The install library is invalid."; return false }
         setTarget(appID, target)
+        var item = downloads[appID] ?? Download(state: .queued)
         if inSession {
             resumeAfterSession.insert(appID)
-            downloads[appID] = Download(state: .paused)
+            item.state = .paused
+            item.progress = SteamDownloadProgress()
+            downloads[appID] = item
             return resumeAfterSession.contains(appID)
         }
-        var item = downloads[appID] ?? Download(state: .queued)
         item.state = .queued
         downloads[appID] = item
         queue.append(appID)
@@ -1879,27 +1883,31 @@ final class SteamOwnedLibrary: ObservableObject {
     /// Stops a download. A first-time install also loses its partial files;
     /// an update of an installed game is only paused, never deleted.
     func cancelInstall(_ appID: Int, installed: Bool) {
+        guard downloads[appID] != nil else { return }
         guard !deleting.contains(appID), !cloudBusy.contains(appID), cloud[appID]?.phase != .checking,
               GameMover.shared.moving == nil else { error = "Wait for the file operation to finish."; return }
         let running = active?.id == appID ? active?.task : nil
         pause(appID)
         downloads[appID] = nil
         guard !installed, let game = game(appID) else { return }
-        // BCD DLC (owner, 2026-10-22: never remember the DLC answer, ask every time): a cancelled first install keeps no
-        // DLC answer; the next Install asks again.
-        dlc.choices.forget(appID)
         let library = library(for: appID)
         deleting.insert(appID)
         Task { @MainActor in
             defer { deleting.remove(appID) }
             await running?.value
+            // A cancelled worker may still commit its install before the library scan catches up.
+            guard downloads[appID] == nil, !SteamGamesModel.shared.games.contains(where: { $0.id == appID }) else { return }
             do {
                 let apps = try ExternalDrives.nativeURL(library, write: true)
+                guard try SteamInstallFiles.canDiscardPartial(appID: appID, folderName: game.folderName, steamApps: apps) else { return }
                 try SteamInstallFiles.delete(appID: appID, folderName: game.folderName, steamApps: apps)
+                // Only a cancelled first install should ask for DLC again.
+                dlc.choices.forget(appID)
                 setTarget(appID, nil)
                 SteamLog.event("[steam-depot] cancelled app=\(appID) partial-files-removed=1")
             } catch ExternalStorageError.unavailable {
                 // BCD: the drive is not connected: its partial files stay there, and the next Install may choose another place.
+                dlc.choices.forget(appID)
                 setTarget(appID, nil)
                 SteamLog.event("[steam-depot] cancelled app=\(appID) partial-files-removed=0 reason=drive-missing")
             } catch { self.error = "The partial install was kept: " + error.localizedDescription }

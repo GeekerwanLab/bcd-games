@@ -5,6 +5,7 @@
 // Modified 2026-12-28 for GLaDiOS: verify DLC counts even when download sizes are unknown.
 // BCD's game page: its rules, compiled on the host by tests/host/check-bcd-game-page.py with
 // app/Madeira/BCDStore.swift and the rules part of app/Madeira/BCDGamePage.swift, then run.
+// Modified 2026-12-28 for GLaDiOS. Cover stale, replaced and changing downloads in Stop confirmations.
 
 import Foundation
 import SwiftUI
@@ -528,11 +529,30 @@ func dateChecks() {
         model.request(.update)
         model.request(.pause)
         model.request(.resume)
+        store.games[0].state = downloading.state
+        var current = running
+        current.id = ready.id
+        current.steamTransferID = UUID()
+        store.downloads = [current]
         model.request(.cancelDownload)
+        store.downloads[0].doneBytes += 100
+        store.downloads[0].paused = true
         model.answer(true)
         check("Update, Pause, Resume and Stop keep the page, which shows the download",
               recorder.calls == ["update steam.620", "pause steam.620", "resume steam.620", "cancel steam.620"], recorder.calls)
         recorder.calls = []
+        model.request(.cancelDownload)
+        store.downloads[0].steamTransferID = UUID()
+        model.answer(true)
+        check("a replacement task for the same Steam game needs its own question", recorder.calls.isEmpty)
+        model.request(.cancelDownload)
+        store.downloads = []
+        model.answer(true)
+        check("a finished download cannot be stopped", recorder.calls.isEmpty)
+        model.request(.cancelDownload)
+        check("no download, no Stop question", model.pending == nil)
+        store.games[0] = ready
+        store.downloads = [running]
         model.request(.removeFromLibrary)
         model.answer(true)
         check("Remove from library asks, closes the page, and goes through the store's uninstall (its files stay)",
