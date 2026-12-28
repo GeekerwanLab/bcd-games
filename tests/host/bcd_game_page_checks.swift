@@ -2,6 +2,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Modified 2026-12-27 for GLaDiOS: follow the store protocol and the fork's source messages and dates.
+// Modified 2026-12-28 for GLaDiOS: verify DLC counts even when download sizes are unknown.
 // BCD's game page: its rules, compiled on the host by tests/host/check-bcd-game-page.py with
 // app/Madeira/BCDStore.swift and the rules part of app/Madeira/BCDGamePage.swift, then run.
 
@@ -786,6 +787,13 @@ func dateChecks() {
         func spaced(_ text: String?) -> String? { text?.replacingOccurrences(of: "\u{00A0}", with: " ") }
         do {
             recorder.calls = []
+            var unknown = BCDDLCChooser(place: .device, offer: .init(items: [
+                .init(id: 1, name: "Extra", bytes: 0)]), gameBytes: 0)
+            check("unknown sizes: show the chosen count without inventing a download size",
+                  unknown.summary == "下载：已选 1/1 个 DLC", unknown.summary)
+            unknown.selectNone()
+            check("unknown size and no DLC selected: show zero selected",
+                  unknown.summary == "下载：已选 0/1 个 DLC", unknown.summary)
             let dlcBackend = Backend()
             dlcBackend.shown.dlcOffer = BCDDLCOffer(items: [BCDDLCOfferItem(id: 11, name: "Alpha", bytes: 1_500_000_000),
                                                            BCDDLCOfferItem(id: 12, name: "Beta", bytes: 2_000_000_000),
@@ -808,7 +816,7 @@ func dateChecks() {
                   && dlcModel.chooser?.place == .device && dlcBackend.calls.isEmpty && recorder.calls.isEmpty, dlcModel.chooser as Any)
             check("the chooser says what the download comes to: the game and the DLC chosen",
                   dlcModel.chooser?.chosenBytes == 4_500_000_000 && dlcModel.chooser?.totalBytes == 12_800_000_000 + 4_500_000_000
-                  && spaced(dlcModel.chooser?.summary) == "下载量为游戏本体 \(BCDFormat.bytes(12_800_000_000)) + 3 of 3 DLC \(BCDFormat.bytes(4_500_000_000)) = \(BCDFormat.bytes(17_300_000_000))"
+                  && spaced(dlcModel.chooser?.summary) == "下载量为游戏本体 \(BCDFormat.bytes(12_800_000_000)) + 已选 3/3 个 DLC \(BCDFormat.bytes(4_500_000_000)) = \(BCDFormat.bytes(17_300_000_000))"
                   && dlcModel.chooser?.installTitle == "Install", dlcModel.chooser?.summary as Any)
             check("a size and its unit never split across two lines (no-break spaces)",
                   dlcModel.chooser?.summary.contains("12.8\u{00A0}GB") == true && dlcModel.chooser?.summary.contains("=\u{00A0}17.3\u{00A0}GB") == true
@@ -816,7 +824,7 @@ func dateChecks() {
             dlcModel.chooserToggle(12)
             check("a switch turns one DLC off; the total follows",
                   dlcModel.chooser?.selected == [11, 13] && dlcModel.chooser?.chosenBytes == 2_500_000_000
-                  && dlcModel.chooser?.summary.contains("2 of 3 DLC") == true && dlcModel.chooser?.allOn == false)
+                  && dlcModel.chooser?.summary.contains("已选 2/3 个 DLC") == true && dlcModel.chooser?.allOn == false)
             dlcModel.chooserToggle(99)
             check("a DLC that is not in the list can not be switched", dlcModel.chooser?.selected == [11, 13])
             dlcModel.chooserSelectNone()

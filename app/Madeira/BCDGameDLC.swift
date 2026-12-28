@@ -3,6 +3,7 @@
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
 // Modified 2026-12-27 for GLaDiOS: keep the DLC total with its equals sign.
+// Modified 2026-12-28 for GLaDiOS: localize the DLC selection count and download prefix.
 
 import Foundation
 
@@ -66,8 +67,8 @@ struct BCDDLCChooser: Equatable {
     /// The line over Install: the game, the DLC chosen and the total. A size and its unit never split across two lines.
     var summary: String {
         func fixed(_ bytes: Int64) -> String { BCDFormat.bytes(bytes).replacingOccurrences(of: " ", with: "\u{00A0}") }
-        let dlc = "\(selected.count) of \(rows.count) DLC" + (chosenBytes > 0 ? " \(fixed(chosenBytes))" : "")
-        guard gameBytes > 0 else { return "Download: " + dlc }
+        let dlc = "已选 \(selected.count)/\(rows.count) 个 DLC" + (chosenBytes > 0 ? " \(fixed(chosenBytes))" : "")
+        guard gameBytes > 0 else { return "下载：" + dlc }
         guard !selected.isEmpty else { return "Download: the game \(fixed(gameBytes)), no DLC" }
         return "下载量为游戏本体 \(fixed(gameBytes)) + \(dlc) =\u{00A0}\(fixed(totalBytes))"
     }
