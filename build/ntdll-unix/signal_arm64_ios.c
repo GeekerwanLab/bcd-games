@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2026-12-31. Private high x64 pages. LGPL-2.1-or-later. */
 /* Portions copyright 2026 ft7t8drgwf-wq, 125hz, Ash Hopkins and Nikita Kiselov: code taken from https://github.com/willfaust/Madeira (pull requests #461, #469, #517 and #526; commits 459dfa9 and 0db1b82)
  * under LGPL-2.1-or-later and modified for BCD in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /*
@@ -1923,6 +1924,9 @@ static int ios_mach_swp_lse2( uintptr_t rw_addr, int size_lg2, uint64_t in, uint
     }
     return 0;
 }
+
+#include "DeckHighVA.h"
+static int deck_va_mach(thread_t thread, arm_thread_state64_t *state, void *owner, uintptr_t addr);
 
 /* ml938/ml939: defined far below, next to the store emulator they reuse.
  * Declared here because the Mach exception thread is the primary caller and
@@ -4027,7 +4031,9 @@ static void *ios_mach_exception_thread( void *arg )
                     sf_low = ios_lowalloc_translate( (uint64_t)fault_addr, 1, NULL, NULL );
                 }
 
-                if (sf_real || sf_low)
+                if (deck_va_maybe((uintptr_t)fault_addr))
+                    handled = deck_va_mach(thread, &state, sf_peb, (uintptr_t)fault_addr);
+                else if (sf_real || sf_low)
                 {
                     /* The emulators take a ucontext. arm_thread_state64_t IS the
                      * struct a ucontext's mcontext embeds as __ss, and
@@ -15370,6 +15376,8 @@ static int ios_subfloor_classify( uint32_t insn, unsigned *bytes, int *is_write 
     return 0;   /* not ours -- caller takes the existing UNHANDLED path */
 }
 
+#include "DeckHighVAFault.h"
+
 /*
  * ml956: is [real, real + bytes) mapped, with the permission this access
  * needs? Answered with Mach region queries only -- never a dereference -- so
@@ -15447,9 +15455,10 @@ static int ios_subfloor_service( ucontext_t *ctx, void *fault_addr, const char *
      * IOS_LOWALLOC_BASE/LIMIT in virtual_ios.c. */
     /* ml969 widens this: an alias can sit anywhere in the low 4 GB, not just in
      * the ml966 arena, so any SUB-FLOOR address has to be offered to the
-     * registry. Addresses at or above the floor still reject immediately,
-     * which is the common case and keeps the general fault path cheap. */
-    if (!real && addr >= IOS_SUBFLOOR_FLOOR) return 0;
+     * registry. Outside that range only a registered high page may
+     * reach the non-pool signal fallback. */
+    int high = !real && addr >= IOS_SUBFLOOR_FLOOR;
+    if (high && !deck_va_registered(peb, (uintptr_t)addr)) return 0;
 
     /* ml956: read the faulting instruction through a failure-returning copy.
      * A naked deref of PC_sig here is the same self-fault hazard as the
@@ -15470,6 +15479,7 @@ static int ios_subfloor_service( ucontext_t *ctx, void *fault_addr, const char *
      * BEFORE handing the address to an emulator that dereferences it naked.
      * An address-translation hit is not permission to dereference its result. */
     cls = ios_subfloor_classify( insn, &bytes, &is_write );
+    if (high) return cls && deck_va_fault(ctx, peb, addr, insn, bytes, is_write);
     /* classify writes *bytes before it decides, so on a miss the value is a
      * guess -- use a conservative 8-byte span for bounds checks in that case
      * and keep the accessibility probe gated on the result, as before. */

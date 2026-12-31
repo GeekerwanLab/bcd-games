@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2026-12-31. Private high x64 pages. LGPL-2.1-or-later. */
 /* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Protect pool headroom and swap returns. LGPL-2.1-or-later. */
 /* Modified by BCD on 2026-12-16 for the optional interior VA scan. */
 /* Portions copyright 2026 Vugar: code taken from https://github.com/willfaust/Madeira (pull request #622, commit 3adceb56: the free-area scan
@@ -777,6 +778,10 @@ static int ios_pool_live_overlap( uintptr_t rw_start, size_t size,
                                   size_t *off_out, void **peb_out );
 
 void *ios_jit_current_peb(void);
+
+#define DECK_VA_IMPLEMENTATION
+#include "DeckHighVA.h"
+#undef DECK_VA_IMPLEMENTATION
 /* ml966: defined further down but called from the sub-floor registration site
  * above it, so it needs a prototype here (the build passes
  * -Wno-implicit-function-declaration, which would otherwise turn the call into
@@ -15216,6 +15221,7 @@ void ios_jit_reclaim_process( void *peb )
     int i, j;
     char *rx_base = (char *)ios_jit_rx_base_global;
 
+    deck_va_drop_owner( peb );
     /* madeira-bcd: its Social Club reservations go when the next helper asks */
     ios_sc_grants_owner_died( peb );
     ios_ea_grants_owner_died( peb );   /* the EA app's, the same way; nothing unless env.MADEIRA_EA_CEF = 1 gave one */
@@ -41941,12 +41947,16 @@ static unsigned int ios_hint_storm_limit( void )
 }
 static __thread struct ios_hint_storm ios_hint_storm_tls;
 
+#include "DeckHighVAWine.h"
+
 NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
                                          SIZE_T *size_ptr, ULONG type, ULONG protect )
 {
     const void *hint = ret ? *ret : NULL;
     const ULONGLONG want = size_ptr ? *size_ptr : 0;
     NTSTATUS status = ios_nt_impl_NtAllocateVirtualMemory( process, ret, zero_bits, size_ptr, type, protect );
+    if (!zero_bits && NT_ERROR(status))
+        status = deck_va_retry(status, process, ret, size_ptr, hint, want, type, protect);
     unsigned int hs_limit = ios_hint_storm_limit();   /* madeira-bcd round 626 (U2 S5): 0 unless env.MADEIRA_HINT_STORM_N */
 
     if (hs_limit && process == NtCurrentProcess() && ret && size_ptr)
@@ -43542,6 +43552,8 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
     const void *hint = ret ? *ret : NULL;
     const ULONGLONG want = size_ptr ? *size_ptr : 0;
     NTSTATUS status = ios_nt_impl_NtAllocateVirtualMemoryEx( process, ret, size_ptr, type, protect, parameters, count );
+    if (!count && NT_ERROR(status))
+        status = deck_va_retry(status, process, ret, size_ptr, hint, want, type, protect);
 
     if (NT_ERROR( status ))
         ios_ntfail_alloc( "NtAllocateVirtualMemoryEx", status, process, hint, want, type, protect, 0, parameters, count );
@@ -44078,6 +44090,19 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     TRACE("%p %p %08lx %x\n", process, addr, size, type );
 
 #ifdef WINE_IOS
+    if (process == NtCurrentProcess() && deck_va_maybe((uintptr_t)addr) &&
+        (type == MEM_RELEASE || type == MEM_DECOMMIT))
+    {
+        enum deck_va_result vr = deck_va_free(ios_jit_current_peb(), (uintptr_t)addr,
+                                               size, type == MEM_RELEASE);
+        if (vr == DECK_VA_BOUNDS) return STATUS_INVALID_PARAMETER;
+        if (vr == DECK_VA_OK)
+        {
+            *addr_ptr = ROUND_ADDR(addr, page_mask);
+            *size_ptr = DECK_VA_PAGE;
+            return STATUS_SUCCESS;
+        }
+    }
     ios_vm_note_free( addr, size, type );
     ios_oversize_note_free( process, addr, type );   /* madeira-bcd (K7R, build 663): log only */
     /* ml966: a low guest allocation must be freed through its backing, and the
@@ -44698,6 +44723,22 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 #endif
 
 #ifdef WINE_IOS
+    if (process == NtCurrentProcess() && deck_va_maybe((uintptr_t)addr))
+    {
+        unsigned previous;
+        enum deck_va_result vr = deck_va_protect(ios_jit_current_peb(), (uintptr_t)addr,
+                                                  size, new_prot, &previous);
+        if (vr == DECK_VA_BOUNDS) return STATUS_INVALID_PARAMETER;
+        if (vr == DECK_VA_DENIED) return STATUS_INVALID_PAGE_PROTECTION;
+        if (vr == DECK_VA_UNCOMMITTED) return STATUS_NOT_COMMITTED;
+        if (vr == DECK_VA_OK)
+        {
+            if (old_prot) *old_prot = previous;
+            *addr_ptr = ROUND_ADDR(addr, page_mask);
+            *size_ptr = DECK_VA_PAGE;
+            return STATUS_SUCCESS;
+        }
+    }
     LPVOID ios_patch_requested = addr;
     SIZE_T ios_patch_length = size;
     struct ios_ntprotect_armed_save ios_armed_save = {{{0, 0}}, 0, 0};
@@ -46318,6 +46359,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
     NTSTATUS status;
 
 #ifdef WINE_IOS
+    if (process == NtCurrentProcess() && deck_va_maybe((uintptr_t)addr) &&
+        deck_va_query(addr, info_class, buffer, len, res_len, &status))
+        return status;
     if (info_class == MemoryWineIosSubfloorWindow)
     {
         extern int ios_subfloor_enum( int idx, unsigned long long *low, unsigned long long *real,
@@ -47477,6 +47521,9 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 {
     unsigned int status;
 
+    if (process == NtCurrentProcess() &&
+        deck_va_copy(addr, buffer, size, bytes_read, 0, &status)) return status;
+
     if (!virtual_check_buffer_for_write( buffer, size ))
     {
         status = STATUS_ACCESS_VIOLATION;
@@ -47522,6 +47569,9 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
     unsigned int status;
 #ifdef WINE_IOS
     int reach;
+
+    if (process == NtCurrentProcess() &&
+        deck_va_copy(addr, (void *)buffer, size, bytes_written, 1, &status)) return status;
 
     /* madeira-bcd: a program's write into its own memory (ios_self_write). The pseudo-handle only, like
      * NtReadVirtualMemory's branch above. A write that stops at its first page takes the server request below. */
@@ -47703,6 +47753,22 @@ NTSTATUS WINAPI NtSetInformationVirtualMemory( HANDLE process,
 NTSTATUS WINAPI NtFlushInstructionCache( HANDLE handle, const void *addr, SIZE_T size )
 {
 #ifdef WINE_IOS
+    if (handle == GetCurrentProcess() && deck_va_maybe((uintptr_t)addr))
+    {
+        struct deck_va_ref ref;
+        enum deck_va_result vr = deck_va_pin(ios_jit_current_peb(), (uintptr_t)addr,
+                                              size ? size : 1, DECK_VA_LOAD, &ref);
+        if (vr == DECK_VA_OK)
+        {
+            /* The PE wrapper still receives the original guest address for
+             * FEX invalidation. Never pass the high VA to a host cache op. */
+            if (size) sys_icache_invalidate(ref.data, size);
+            deck_va_unpin(&ref);
+            return STATUS_SUCCESS;
+        }
+        if (vr != DECK_VA_MISS || (uintptr_t)addr >= (uintptr_t)host_addr_space_limit)
+            return STATUS_INVALID_ADDRESS;
+    }
     /* ml1202: nothing is mapped below 4GB on iOS, and __clear_cache's `ic ivau`
      * on such an address faults (the sub-floor service cannot emulate cache
      * maintenance). A Delphi program at 0x400000 patched 5 bytes of its own

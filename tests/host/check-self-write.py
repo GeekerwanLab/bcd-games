@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 Russell Barton
+# Modified by GeekerwanLab on 2026-12-31 to cover high guest pages.
 # Modified by BCD (thebcd69), 2026-11-11: the switch is off unless exactly 1.
 # Portions copyright 2026 Bogdan Seniuc: code taken from https://github.com/thebcd69/bcd-games (pull request #55 by bogsen)
 # under GPL-3.0-or-later and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
@@ -80,6 +81,11 @@ CUT = "\n".join(vprot + [
     cut(src, "static SIZE_T ios_self_write( char *dst, const char *src, SIZE_T size, unsigned *paths, BOOL private_view )"),
     cut(src, "static void ios_self_write_log( const char *dst, SIZE_T size, SIZE_T done, unsigned paths )"),
     cut(src, "static int ios_self_write_in_reach( const char *addr, SIZE_T size )"),
+    "#define PAGE_NOACCESS 1",
+    (root / "build/ntdll-unix/DeckHighVA.h").read_text(),
+    "struct deck_va_space deck_va_space;",
+    "#define __TRY if (1)\n#define __EXCEPT else\n#define __ENDTRY",
+    cut((root / "build/ntdll-unix/DeckHighVAWine.h").read_text(), "static int deck_va_copy("),
     cut(src, "NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *buffer,"),
 ])
 check("the functions, the protect record, the zone table and the seven VPROT bits are found", len(vprot) == 7)
@@ -217,6 +223,25 @@ static void test_pages( void )
 {
     static const BYTE refused[] = { RO, RW | VPROT_GUARD, VPROT_READ | VPROT_WRITE /* uncommitted */, 0 };
     unsigned i;
+
+    /* Exercise the real current-process transfer before the existing
+     * self-write and server cases. The fixture owns one high guest page. */
+    {
+        const uintptr_t high = UINT64_C(0x700100000000);
+        struct deck_va_slot *slot = &deck_va_space.slots[0];
+        T( deck_va_valid_protection(PAGE_READWRITE) );
+        slot->base = high;
+        slot->owner = cur_peb;
+        slot->protect = PAGE_READWRITE;
+        slot->life = DECK_VA_LIVE;
+        deck_va_space.live = 1;
+        T( nw((void *)high, 16) == STATUS_SUCCESS && n == 16 && !n_server );
+        T( !memcmp(deck_va_space.bytes[0], data, 16) );
+        slot->protect = PAGE_READONLY;
+        T( nw((void *)high, 16) == STATUS_PARTIAL_COPY && n == 0 && !n_server );
+        T( slot->life == DECK_VA_LIVE );
+        memset(&deck_va_space, 0, sizeof(deck_va_space));
+    }
 
     reset(); layout( 0, 4, RW );
     T( sw( P(0) + 0xff0, 0x20 ) == 0x20 && paths == 1 && !memcmp( P(0) + 0xff0, data, 0x20 ) );
