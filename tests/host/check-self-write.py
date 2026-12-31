@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 Russell Barton
+# Modified by GeekerwanLab on 2026-12-31 to cover high guest pages.
 # Modified by BCD (thebcd69), 2026-11-11: the switch is off unless exactly 1.
 # Portions copyright 2026 Bogdan Seniuc: code taken from https://github.com/thebcd69/bcd-games (pull request #55 by bogsen)
 # under GPL-3.0-or-later and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
@@ -50,12 +51,14 @@ def cut(text, start, end="\n}\n"):
 
 
 # ---------------------------------------------------------------- 1. the cut code, run
-alias_a, alias_b = "#define IOS_JIT_MAX_ANON_ALIASES", "static volatile int ios_jit_anon_alias_count = 0;\n"
+# Cover the full alias table, including the min/max guard used by
+# ios_jit_anon_alias_find_cover. Stop before the unrelated census counters.
+aliases = src[src.index("#define IOS_JIT_MAX_ANON_ALIASES"):src.index("static volatile int ios_jit_anon_alias_live =")]
 vprot = re.findall(r"^#define VPROT_(?:READ|WRITE|EXEC|WRITECOPY|GUARD|COMMITTED|WRITEWATCH) +0x[0-9a-fA-F]+$", src, re.M)
 CUT = "\n".join(vprot + [
     *[re.search(r"^#define " + name + r" +0x[0-9a-fA-F]+.*$", src, re.M).group(0)
       for name in ("VPROT_SYSTEM", "VPROT_PLACEHOLDER", "VPROT_FREE_PLACEHOLDER", "IOS_VIEW_QUARANTINED")],
-    src[src.index(alias_a):src.index(alias_b) + len(alias_b)],
+    aliases, cut(src, "static int ios_jit_anon_alias_lookup_span("),
     cut(src, "static int get_unix_prot( BYTE vprot )"),
     cut(src, "int ios_jit_anon_alias_find_cover(void *user_va, size_t size, void **rw_out, void **rx_out)"),
     cut(src, "uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr)"),
@@ -78,6 +81,11 @@ CUT = "\n".join(vprot + [
     cut(src, "static SIZE_T ios_self_write( char *dst, const char *src, SIZE_T size, unsigned *paths, BOOL private_view )"),
     cut(src, "static void ios_self_write_log( const char *dst, SIZE_T size, SIZE_T done, unsigned paths )"),
     cut(src, "static int ios_self_write_in_reach( const char *addr, SIZE_T size )"),
+    "#define PAGE_NOACCESS 1",
+    (root / "build/ntdll-unix/DeckHighVA.h").read_text(),
+    "struct deck_va_space deck_va_space;",
+    "#define __TRY if (1)\n#define __EXCEPT else\n#define __ENDTRY",
+    cut((root / "build/ntdll-unix/DeckHighVAWine.h").read_text(), "static int deck_va_copy("),
     cut(src, "NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *buffer,"),
 ])
 check("the functions, the protect record, the zone table and the seven VPROT bits are found", len(vprot) == 7)
@@ -215,6 +223,25 @@ static void test_pages( void )
 {
     static const BYTE refused[] = { RO, RW | VPROT_GUARD, VPROT_READ | VPROT_WRITE /* uncommitted */, 0 };
     unsigned i;
+
+    /* Exercise the real current-process transfer before the existing
+     * self-write and server cases. The fixture owns one high guest page. */
+    {
+        const uintptr_t high = UINT64_C(0x700100000000);
+        struct deck_va_slot *slot = &deck_va_space.slots[0];
+        T( deck_va_valid_protection(PAGE_READWRITE) );
+        slot->base = high;
+        slot->owner = cur_peb;
+        slot->protect = PAGE_READWRITE;
+        slot->life = DECK_VA_LIVE;
+        deck_va_space.live = 1;
+        T( nw((void *)high, 16) == STATUS_SUCCESS && n == 16 && !n_server );
+        T( !memcmp(deck_va_space.bytes[0], data, 16) );
+        slot->protect = PAGE_READONLY;
+        T( nw((void *)high, 16) == STATUS_PARTIAL_COPY && n == 0 && !n_server );
+        T( slot->life == DECK_VA_LIVE );
+        memset(&deck_va_space, 0, sizeof(deck_va_space));
+    }
 
     reset(); layout( 0, 4, RW );
     T( sw( P(0) + 0xff0, 0x20 ) == 0x20 && paths == 1 && !memcmp( P(0) + 0xff0, data, 0x20 ) );
@@ -431,6 +458,7 @@ int main( int argc, char **argv )
     ios_jit_anon_aliases[0] = (struct ios_jit_anon_alias){ .user_va = (ULONG_PTR)G + 8 * HPG, .user_va_end = (ULONG_PTR)G + 9 * HPG,
                                                            .jit_rw_alias = (ULONG_PTR)alias_rw, .jit_rx_alias = (ULONG_PTR)alias_rw };
     ios_jit_anon_alias_count = 1;
+    ios_jit_anon_alias_recompute_bounds();
     for (i = 0; i < (int)sizeof(data); i++) data[i] = (unsigned char)(i * 7 + 3);
     setenv( "MADEIRA_SELF_WRITE", "1", 1 );   /* off by default; every test but test_switch runs with it on */
     if (argc > 1 && !strcmp( argv[1], "log" )) test_log();
