@@ -1721,6 +1721,7 @@ static int ios_mach_deliver_guest_exception( thread_t thread, arm_thread_state64
                                              uintptr_t thread_teb );
 
 #ifdef WINE_IOS
+static int ios_addr_in_exec_alias( uintptr_t addr );
 /***********************************************************************
  *           ios_dump_guest_callers                              (ml1002)
  *
@@ -5503,9 +5504,16 @@ static void *ios_mach_exception_thread( void *arg )
                     if (ios_anon_store_flush_on() && !in_jit)
                     {
                         extern int ios_jit_pool_image_pc( uintptr_t pc, uintptr_t *pe_addr_out );
+                        extern unsigned char ios_reclaim_page_vprot( unsigned long long va );
                         if (((rx && sz && fault_pc >= rx && fault_pc < rx + sz) || ios_jit_low_contains( (uintptr_t)fault_pc )) &&
                             !ios_jit_pool_image_pc( (uintptr_t)fault_pc, NULL ) &&
                             ios_jit_anon_alias_lookup( fault_addr ) == rw_addr &&
+                            /* A 4 KB committed RW data page sharing a 16 KB host RX alias
+                             * with adjacent code (e.g. V8's 12 KB MemoryChunk header before
+                             * +0x3000 code) has no VPROT_EXEC and no FEX SMC interval:
+                             * handing it to FEX passes C0000005 through to SEH. Emulate it
+                             * directly via rw_addr; keep FEX hand-off for EXEC/guard/RO. */
+                            (ios_reclaim_page_vprot( (unsigned long long)fault_addr ) & 0x7eu) != 0x22u &&
                             ((insn & 0x0a000000u) == 0x08000000u) &&
                             ios_anon_store_is_write( thread ) &&
                             ios_anon_store_should_hand( thread, (unsigned long long)fault_addr, store_slot, thread_teb ))
@@ -7158,6 +7166,12 @@ wx_done: ;
                 if (!handled && fa != (uint64_t)fault_pc &&
                     fa >= 0x7C00000000ULL && fa < 0x8000000000ULL)
                 {
+                    /* Executable aliases (JIT pool RX, pool-low RX, or an anonymous RWX
+                     * alias steered into [0x7C,0x80)) are non-writable on the host by
+                     * design so guest writes trap into FEX for SMC invalidation before
+                     * RW-alias emulation. Never mprotect(RW) or zero-fill them here. */
+                    if (ios_addr_in_exec_alias( (uintptr_t)fa ))
+                        goto skip_reclaim_band;
                     static volatile uint64_t rr_pg[16] = {0};
                     static volatile uint32_t rr_n[16]  = {0};
                     /* iOS uses 16KB host pages. NOTE: `host_page_size` in this

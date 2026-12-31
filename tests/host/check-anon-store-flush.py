@@ -51,6 +51,8 @@ static int ios_jit_low_contains(uintptr_t a) { (void)a; return g_in_low; }
 static int ios_jit_pool_image_pc(uintptr_t pc, uintptr_t *out) { (void)pc; (void)out; return g_in_pool_img; }
 static int ios_anon_store_is_write(thread_t t) { (void)t; return g_is_write; }
 static uintptr_t ios_jit_anon_alias_lookup(uintptr_t a) { return g_alias_match ? (a + 0x100000ull) : 0; }
+static unsigned char g_page_vprot = 0x27;
+static unsigned char ios_reclaim_page_vprot(unsigned long long va) { (void)va; return g_page_vprot; }
 static volatile unsigned ios_anon_store_handed;
 ''' + src[src.index('#define IOS_MAX_WINE_THREADS '):src.index('static int ios_anon_store_flush_on(')] + r'''
 ''' + say_fn + "\n" + should_fn + r'''
@@ -126,6 +128,27 @@ int main(void)
     CHECK(ios_anon_store_should_hand(1,0x5000,1,2), "reused name with new TEB starts a new attempt");
     for (int i=0; i<2; i++) ios_anon_store_should_hand(1,0x5000,1,2);
     CHECK(ios_anon_store_should_hand(2,0x5000,1,2), "a replacement thread does not inherit retries");
+    /* A 4 KB committed RW data sub-page (e.g. V8 MemoryChunk header) sharing a
+     * 16 KB host RX alias with adjacent code must emulate directly without FEX. */
+    g_page_vprot = 0x23;
+    emu = run_step(0x66, 0, 0x160001000ull, 0x7d84440000ull, 0xd9000003u, &handed);
+    CHECK(emu == 1 && handed == 0, "on: committed RW non-exec sub-page emulates directly");
+    /* RX SMC-armed code page still hands off 3 times then emulates on the 4th. */
+    g_page_vprot = 0x25;
+    for (int i = 1; i <= 3; i++) {
+        emu = run_step(0x67, 0, 0x160001000ull, 0x7d84443000ull, 0xd9000003u, &handed);
+        CHECK(emu == 0 && handed == 1, "on: committed RX SMC-armed page hands off to FEX");
+    }
+    emu = run_step(0x67, 0, 0x160001000ull, 0x7d84443000ull, 0xd9000003u, &handed);
+    CHECK(emu == 1 && handed == 0, "on: committed RX SMC-armed page emulates on 4th arrival");
+    /* Uncommitted guard and special flags continue to hand off to FEX. */
+    unsigned char hand_vprots[] = { 0x00, 0x33, 0x2b, 0x63 };
+    for (unsigned i = 0; i < sizeof(hand_vprots); i++) {
+        g_page_vprot = hand_vprots[i];
+        emu = run_step(0x68 + i, 0, 0x160001000ull, 0x7d8447f000ull + i * 0x1000ull, 0xd9000003u, &handed);
+        CHECK(emu == 0 && handed == 1, "on: guard/special/uncommitted page hands off to FEX");
+    }
+    g_page_vprot = 0x27;
     return fail ? 1 : 0;
 }
 '''
