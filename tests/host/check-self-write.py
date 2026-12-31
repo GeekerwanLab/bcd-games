@@ -50,12 +50,14 @@ def cut(text, start, end="\n}\n"):
 
 
 # ---------------------------------------------------------------- 1. the cut code, run
-alias_a, alias_b = "#define IOS_JIT_MAX_ANON_ALIASES", "static volatile int ios_jit_anon_alias_count = 0;\n"
+# Cover the full alias table, including the min/max guard used by
+# ios_jit_anon_alias_find_cover. Stop before the unrelated census counters.
+aliases = src[src.index("#define IOS_JIT_MAX_ANON_ALIASES"):src.index("static volatile int ios_jit_anon_alias_live =")]
 vprot = re.findall(r"^#define VPROT_(?:READ|WRITE|EXEC|WRITECOPY|GUARD|COMMITTED|WRITEWATCH) +0x[0-9a-fA-F]+$", src, re.M)
 CUT = "\n".join(vprot + [
     *[re.search(r"^#define " + name + r" +0x[0-9a-fA-F]+.*$", src, re.M).group(0)
       for name in ("VPROT_SYSTEM", "VPROT_PLACEHOLDER", "VPROT_FREE_PLACEHOLDER", "IOS_VIEW_QUARANTINED")],
-    src[src.index(alias_a):src.index(alias_b) + len(alias_b)],
+    aliases, cut(src, "static int ios_jit_anon_alias_lookup_span("),
     cut(src, "static int get_unix_prot( BYTE vprot )"),
     cut(src, "int ios_jit_anon_alias_find_cover(void *user_va, size_t size, void **rw_out, void **rx_out)"),
     cut(src, "uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr)"),
@@ -431,6 +433,7 @@ int main( int argc, char **argv )
     ios_jit_anon_aliases[0] = (struct ios_jit_anon_alias){ .user_va = (ULONG_PTR)G + 8 * HPG, .user_va_end = (ULONG_PTR)G + 9 * HPG,
                                                            .jit_rw_alias = (ULONG_PTR)alias_rw, .jit_rx_alias = (ULONG_PTR)alias_rw };
     ios_jit_anon_alias_count = 1;
+    ios_jit_anon_alias_recompute_bounds();
     for (i = 0; i < (int)sizeof(data); i++) data[i] = (unsigned char)(i * 7 + 3);
     setenv( "MADEIRA_SELF_WRITE", "1", 1 );   /* off by default; every test but test_switch runs with it on */
     if (argc > 1 && !strcmp( argv[1], "log" )) test_log();
