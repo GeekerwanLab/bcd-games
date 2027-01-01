@@ -684,7 +684,7 @@ def check_build(index, build, folder):
     }
     padding_c = 'static const unsigned int sch_padding_ranges[][2] = {%s};\n' % (
         ','.join('{0x%x,%d}' % p for p in padding) if padding else '{0,0}')
-    code = PRELUDE + function('static int ios_sc_path_is_helper(') + '\n' + region + '\n' + padding_c + \
+    code = PRELUDE + function('static int ios_sc_path_is_helper( const WCHAR *path,') + '\n' + region + '\n' + padding_c + \
         SHA_STANDIN + FIXTURE
     driver = folder / 'test.c'
     driver.write_text(code)

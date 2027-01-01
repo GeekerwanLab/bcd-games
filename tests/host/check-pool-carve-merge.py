@@ -59,7 +59,7 @@ helpers = "".join(cut(src, s) for s in (
     "static int ios_tail_carve_foreign_release(", "static void ios_tail_carves_owner_died("))
 merge_enabled = cut(src, "static int ios_pool_carve_merge_enabled(")
 # The policy (check-pool-code-policy.py) is off here: the allocator asks for the caller's class and the hold rule.
-fg_stub = ("enum { IOS_POOL_FG_OFF = 0, IOS_POOL_FG_OTHER = 1, IOS_POOL_FG_GAME = 2 };\n"
+fg_stub = (next(line for line in src.splitlines() if line.startswith("enum { IOS_POOL_FG_OFF = ")) + "\n"
            "static int ios_pool_fg_class(void) { return IOS_POOL_FG_OFF; }\n" + define("IOS_POOL_OTHER_MAX") +
            define("IOS_POOL_FG_HOLD_SEC") + cut(src, "static int ios_pool_fg_held(")) if has_fg else ""
 

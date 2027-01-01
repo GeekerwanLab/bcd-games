@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 Russell Barton
 # Modified by BCD (thebcd69), 2026-11-11: HEAD's ios_pool_preserve_big_carve is part of the fixture.
-"""env.MADEIRA_POOL_CODE_FOREGROUND = 1: the session's other programs get FEX code buffers of at most 16 MB, and a buffer the
+"""env.MADEIRA_POOL_CODE_FOREGROUND = 1: background programs normally get at most 16 MB per FEX buffer. A buffer the
 program being played freed or left behind is held for it for 120 s (virtual_ios.c pool-fg).
 
 Checks:
@@ -11,6 +11,7 @@ Checks:
      or too long); GAME for an image inside the folder (ASCII case ignored, '/' and '\\' alike, a separator must follow:
      "Far Cry 3" does not hold "Far Cry 3 Blood Dragon"), else OTHER (also with no TEB or no process parameters); both
      variables read at each call; one [pool-fg] line per process; the hold ends at exactly 120 s;
+     Steam GTA V Enhanced's Social Club helper can use the normal budget but cannot take held game buffers;
   2. the real EC_CODE allocation prefix, MEM_RELEASE carve block, merge, cut and exit retire with the real class, on a model of
      the pool (-Wall -Wextra -Werror, and ASan + UBSan): another program is clamped to 16 MB before the budget, gets no cap
      lift for a ready free 128 MB carve but a 16 MB piece cut from it, while the game gets the lift (and so does everyone with
@@ -61,7 +62,10 @@ free_start = src.index("    if ((type & MEM_RELEASE) && ios_jit_rx_base_global &
 release_block = src[free_start:src.index("\n    }\n", src.index("/* pool address but not a live tail carve", free_start)) + 7]
 carve_table = src[src.index("#define IOS_TAIL_CARVE_MAX "):]
 carve_table = carve_table[:carve_table.index("\n\n")] + "\n"
-fg_class = cut(src, "enum { IOS_POOL_FG_OFF = 0")
+fg_class = next(line for line in src.splitlines() if line.startswith("enum { IOS_POOL_FG_OFF = ")) + "\n"
+fg_class += cut(src, "static int ios_sc_path_is_helper( const WCHAR *path,")
+fg_class += cut(src, "static int ios_gta_cef_budget(")
+fg_class += cut(src, "static int ios_pool_fg_class(void)")
 helpers = "".join(cut(src, s) for s in (
     "static size_t ios_pool_hole_between(", "static size_t ios_pool_code_cap(", "int ios_jit_low_contains(",
     "static int ios_pool_low_take(", "static int ios_tail_carve_in_low(", "static int ios_pool_preserve_code_carve(", "static int ios_pool_preserve_big_carve(",
@@ -417,6 +421,68 @@ static size_t relaunch(const char *policy, unsigned pid)
     return got_game;
 }
 
+#define GTA_DIR "C:/Games/Grand Theft Auto V Enhanced"
+static void reset_gta(void)
+{
+    reset("1");
+    setenv("BCD_GAME_FOLDER", GTA_DIR, 1);
+}
+
+static void gta_social_club(void)
+{
+    static struct proc browser, gta, launcher;
+    void *ui, *game_rx, *again;
+    make(&browser, 0x801, "C:/Rockstar/SocialClubHelper.exe");
+    make(&gta, 0x802, GTA_DIR "/GTA5_Enhanced.exe");
+    make(&launcher, 0x803, "C:/Rockstar/Launcher.exe");
+    setenv("MADEIRA_STEAM_HOST_APPID", "3240220", 1);
+    setenv("MADEIRA_DOCK_SESSION", "1", 1);
+    setenv("MADEIRA_STEAM_HOST_LAUNCH", "1", 1);
+    setenv("MADEIRA_EXE", "explorer.exe", 1);
+    setenv("MADEIRA_SC_PA_POOLS", "2", 1);
+    unsetenv("MADEIRA_DOCK_INSTALLS_SESSION");
+    reset_gta();
+    CHECK(fex_ask(&browser, 128 * MB, &ui) == 128 * MB && !at(ui)->fg);
+    CHECK(fex_ask(&gta, 128 * MB, &game_rx) == 128 * MB && at(game_rx)->fg);
+    CHECK(fex_ask(&launcher, 128 * MB, &again) == 16 * MB && !at(again)->fg);
+
+    reset_gta();
+    free_128_at_floor();
+    CHECK(fex_ask(&browser, 128 * MB, &ui) == 16 * MB);
+    reset_gta();
+    CHECK(fex_ask(&gta, 128 * MB, &game_rx) == 128 * MB);
+    give_back(&gta, game_rx, 128 * MB);
+    fake_now += 5;
+    CHECK(fex_ask(&browser, 128 * MB, &ui) == 128 * MB && ui != game_rx && at(game_rx)->free);
+    CHECK(fex_ask(&gta, 128 * MB, &again) == 128 * MB && again == game_rx);
+
+    reset_gta();
+    CHECK(class_of(&browser.teb) == IOS_POOL_FG_GTA_CEF);
+    unsetenv("MADEIRA_DOCK_SESSION");
+    CHECK(class_of(&browser.teb) == IOS_POOL_FG_OTHER);
+    setenv("MADEIRA_DOCK_SESSION", "1", 1);
+    unsetenv("MADEIRA_STEAM_HOST_LAUNCH");
+    CHECK(class_of(&browser.teb) == IOS_POOL_FG_OTHER);
+    setenv("MADEIRA_STEAM_HOST_LAUNCH", "1", 1);
+    setenv("MADEIRA_EXE", "setup.exe", 1);
+    CHECK(class_of(&browser.teb) == IOS_POOL_FG_OTHER);
+    setenv("MADEIRA_EXE", "explorer.exe", 1);
+    setenv("MADEIRA_DOCK_INSTALLS_SESSION", "1", 1);
+    CHECK(class_of(&browser.teb) == IOS_POOL_FG_OTHER);
+    unsetenv("MADEIRA_DOCK_INSTALLS_SESSION");
+    setenv("MADEIRA_SC_PA_POOLS", "1", 1);
+    CHECK(class_of(&browser.teb) == IOS_POOL_FG_OTHER);
+    setenv("MADEIRA_SC_PA_POOLS", "2", 1);
+    CHECK(class_of(&browser.teb) == IOS_POOL_FG_GTA_CEF);
+    setenv("MADEIRA_STEAM_HOST_APPID", "32402200", 1);
+    CHECK(class_of(&browser.teb) == IOS_POOL_FG_OTHER);
+    setenv("MADEIRA_STEAM_HOST_APPID", "1174180", 1);
+    CHECK(fex_ask(&browser, 128 * MB, &ui) == 16 * MB);
+    setenv("MADEIRA_STEAM_HOST_APPID", "271590", 1);
+    CHECK(fex_ask(&browser, 128 * MB, &ui) == 16 * MB);
+    puts("PASS: GTA V Enhanced browser budget, game hold, fallback and session isolation");
+}
+
 int main(void)
 {
     void *p = NULL;
@@ -430,6 +496,7 @@ int main(void)
     puts("PASS: switch unset: upc.exe takes the 128 MB FarCry4.exe #1 left through the cap lift, the game gets 16 MB");
     CHECK(relaunch("1", 0x210) == 128 * MB);
     puts("PASS: switch on: upc.exe gets 16 MB elsewhere within the hold, FarCry4.exe #2 gets the 128 MB back");
+    gta_social_club();
     free(p);
     return 0;
 }

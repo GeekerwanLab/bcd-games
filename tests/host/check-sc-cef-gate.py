@@ -134,7 +134,7 @@ proc_helpers = enums + ''.join(function(proc, sig) for sig in (
 ))
 virt_helpers = ''.join(function(native, sig) for sig in (
     'static int ios_sc_name_is(',
-    'static int ios_sc_path_is_helper(',
+    'static int ios_sc_path_is_helper( const WCHAR *path,',
     'static int ios_sc_refused_name(',
     'static int ios_sc_cef_refuse(',
     'static int ios_resource_only_map(',

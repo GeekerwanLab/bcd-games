@@ -6439,7 +6439,25 @@ USHORT ios_cur_image_info_machine(void)
  * the game folder and IOS_POOL_FG_OTHER when not. Its image path is read lock-free from its own PEB, as ios_thread_stack_floor does;
  * an unreadable path counts as another program. Both variables are read at each new carve (a few hundred per session), so a later
  * session of the same app run sees its own. One [pool-fg] line per process. */
-enum { IOS_POOL_FG_OFF = 0, IOS_POOL_FG_OTHER = 1, IOS_POOL_FG_GAME = 2 };
+enum { IOS_POOL_FG_OFF = 0, IOS_POOL_FG_OTHER = 1, IOS_POOL_FG_GAME = 2, IOS_POOL_FG_GTA_CEF = 3 };
+static int ios_sc_path_is_helper( const WCHAR *, size_t );
+
+/* GLaDiOS: the single CEF process also renders the in-game Social Club UI.
+ * Its 16 MiB buffer rolls over during the page-ready deadline (error 17).
+ * Keep the ordinary budget, the game's free-list hold and the fallback to
+ * smaller buffers. All other helpers keep the background cap. */
+static int ios_gta_cef_budget( const WCHAR *path, size_t len )
+{
+    const char *v;
+    return ios_sc_path_is_helper( path, len ) &&
+           (v = getenv( "MADEIRA_STEAM_HOST_APPID" )) && !strcmp( v, "3240220" ) &&
+           (v = getenv( "MADEIRA_DOCK_SESSION" )) && !strcmp( v, "1" ) &&
+           (v = getenv( "MADEIRA_STEAM_HOST_LAUNCH" )) && !strcmp( v, "1" ) &&
+           (v = getenv( "MADEIRA_EXE" )) && !strcmp( v, "explorer.exe" ) &&
+           (v = getenv( "MADEIRA_SC_PA_POOLS" )) && !strcmp( v, "2" ) &&
+           (!(v = getenv( "MADEIRA_DOCK_INSTALLS_SESSION" )) || !strcmp( v, "0" ));
+}
+
 static int ios_pool_fg_class(void)
 {
     static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -6462,6 +6480,8 @@ static int ios_pool_fg_class(void)
     pp = peb ? peb->ProcessParameters : NULL;
     if (pp) { path = pp->ImagePathName.Buffer; len = pp->ImagePathName.Length / sizeof(WCHAR); }
     cls = ios_pool_path_in_folder( path, len, folder, n ) ? IOS_POOL_FG_GAME : IOS_POOL_FG_OTHER;
+    if (cls == IOS_POOL_FG_OTHER && pp && !(pp->ImagePathName.Length % sizeof(WCHAR)) &&
+        ios_gta_cef_budget( path, len )) cls = IOS_POOL_FG_GTA_CEF;
     pthread_mutex_lock( &log_lock );
     for (i = 0; i < logged_n && logged_pid[i] != pid; i++) ;
     if (i == logged_n && logged_n < 64)
@@ -6472,7 +6492,8 @@ static int ios_pool_fg_class(void)
         name[k] = 0;
         dprintf( 2, "[pool-fg] madeira-bcd: %s is %s (game folder \"%s\")%s\n", k ? name : "(no image path)",
                  cls == IOS_POOL_FG_GAME ? "the program being played" : "another program", folder,
-                 cls == IOS_POOL_FG_GAME ? "" : ": code buffers of at most 16 MB" );
+                 cls == IOS_POOL_FG_GAME ? "" : cls == IOS_POOL_FG_GTA_CEF ?
+                 ": GTA V Enhanced CEF uses the code budget" : ": code buffers of at most 16 MB" );
     }
     pthread_mutex_unlock( &log_lock );
     return cls;
@@ -42645,7 +42666,8 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
         size_t tail_cap = ~(size_t)0, budget_cap = ~(size_t)0;
         void *carve_peb = ios_jit_current_peb();   /* madeira-bcd: the carve's owner, see ios_tail_carve_ready */
         int fg_class = ios_pool_fg_class();          /* madeira-bcd pool-fg */
-        int carve_fg = fg_class == IOS_POOL_FG_GAME, carve_other = fg_class == IOS_POOL_FG_OTHER;
+        int carve_fg = fg_class == IOS_POOL_FG_GAME;
+        int carve_other = fg_class == IOS_POOL_FG_OTHER || fg_class == IOS_POOL_FG_GTA_CEF;
         /* ml459 (#75): cap a single EC code buffer at 16MB. FEX asks for 32MB
          * once its buffers get hot, but an old generation stays pinned by any
          * thread still referencing it (see [pool-tail] PIN) — and a 32MB
@@ -42692,8 +42714,8 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
                                             ios_pool_head_reserve +
                                             ios_pool_hole_between( ios_jit_pool_size_global, head_now, tail_now,
                                                                    ios_jit_hole2_off, ios_jit_hole2_end ) );
-            /* madeira-bcd pool-fg: the session's other programs get at most IOS_POOL_OTHER_MAX, from a free carve too (no lift) */
-            if (carve_other && cap > IOS_POOL_OTHER_MAX) cap = IOS_POOL_OTHER_MAX;
+            /* The browser keeps the computed cap. No helper may lift it for a free carve. */
+            if (fg_class == IOS_POOL_FG_OTHER && cap > IOS_POOL_OTHER_MAX) cap = IOS_POOL_OTHER_MAX;
             /* A retired generation of this size already sitting on the carve
              * free-list costs the pool nothing new: never refuse that. */
             budget_cap = cap;

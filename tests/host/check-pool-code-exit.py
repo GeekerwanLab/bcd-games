@@ -35,6 +35,7 @@ def function(signature):
     return source[start:source.index('\n}', start) + 2] + '\n'
 
 
+fg_classes = next(line for line in source.splitlines() if line.startswith('enum { IOS_POOL_FG_OFF = '))
 fg_policy = '\n'.join(line for line in source.splitlines() if line.startswith(('#define IOS_POOL_OTHER_MAX ', '#define IOS_POOL_FG_HOLD_SEC '))) + '\n' + function('static int ios_pool_fg_held(')
 helpers = next(line for line in source.splitlines() if line.startswith('#define IOS_POOL_CUT_MIN ')) + '\n' + ''.join(function(signature) for signature in (
     'static size_t ios_pool_hole_tail_start(',
@@ -113,7 +114,7 @@ static uintptr_t owner;
 static int scan_busy, scans, occupied;
 static void *ios_jit_current_peb(void) { return (void *)owner; }
 /* madeira-bcd pool-fg: the policy is off in this fixture (tests/host/check-pool-code-policy.py covers it) */
-enum { IOS_POOL_FG_OFF = 0, IOS_POOL_FG_OTHER = 1, IOS_POOL_FG_GAME = 2 };
+''' + fg_classes + r'''
 static int ios_pool_fg_class(void) { return IOS_POOL_FG_OFF; }
 ''' + fg_policy + r'''
 static uintptr_t ios_wow_base(void) { return 0; }
