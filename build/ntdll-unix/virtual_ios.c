@@ -1,3 +1,4 @@
+/* Modified 2027-01-01 for the HOI4 address placement experiment. LGPL-2.1-or-later. */
 /* Modified by GeekerwanLab for GLaDiOS on 2026-12-31. Private high x64 pages. LGPL-2.1-or-later. */
 /* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Protect pool headroom and swap returns. LGPL-2.1-or-later. */
 /* Modified by BCD on 2026-12-16 for the optional interior VA scan. */
@@ -16764,6 +16765,8 @@ static void free_view( struct file_view *view )
 }
 
 
+static void hoi4_forget_lower( const struct file_view *view );
+
 /***********************************************************************
  *           unregister_view
  *
@@ -16771,6 +16774,7 @@ static void free_view( struct file_view *view )
  */
 static void unregister_view( struct file_view *view )
 {
+    hoi4_forget_lower( view );
     if (mmap_is_in_reserved_area( view->base, view->size ))
         free_ranges_remove_view( view );
     wine_rb_remove( &views_tree, &view->entry );
@@ -26192,6 +26196,228 @@ static void ios_va_interior_report( const struct ios_va_scan *scan, NTSTATUS sta
     errno = saved;
 }
 
+static void *hoi4_owner( void );
+
+/* Steam HOI4. Fast repeated scans of two common private data sizes only.
+ * A full slow scan establishes one lower bound per size. Walk the current
+ * Wine views from there in ascending order. Favoring the most recent hole
+ * instead fragmented a mixed-size workload. No pages or handles are held.
+ * All accesses, including unregister_view, are under virtual_mutex. */
+#define HOI4_HIT_LIMIT 63
+#define HOI4_WALK_LIMIT 256
+#define HOI4_HOST_LIMIT 32
+
+/* Check every exclusion used for interior scans, except that an actual
+ * placement follows the normal mapper's current LayerKit preference.
+ * map_free_area_scanned alone decides whether that preference applies.
+ * The host region query and no-replacement mapping remain mandatory. */
+static int hoi4_candidate_clear( uintptr_t lo, uintptr_t hi )
+{
+    struct reserved_area *area;
+    unsigned i;
+    uintptr_t rw = (uintptr_t)ios_jit_rw_base_global;
+
+    if (ios_exe_win_state < 0 || (ios_exe_win_base && ios_va_intersects( lo, hi, ios_exe_win_base, ios_exe_win_size ))) return 0;
+    if (ios_in_layerkit( lo, hi - lo )) return 0;
+    if (ios_jit_pool_intersects( (void *)lo, hi - lo )) return 0;
+    if (ios_jit_low_size_global && rw > ios_jit_low_rw_global && hi > ios_jit_low_rw_global && lo < rw) return 0;
+    if (ios_wow_window_covering( (void *)lo, (void *)hi )) return 0;
+    if (ios_fex_arena_end_unix && hi > ios_fex_arena_base_unix && lo < ios_fex_arena_end_unix) return 0;
+    if (ios_va_intersects( lo, hi, ios_jumbo_hold_base, ios_jumbo_hold_size )) return 0;
+    if ((ios_cage_holdback_live || ios_cage_window_tail_live) && hi > IOS_CAGE_BASE && lo < IOS_CAGE_BASE + IOS_CAGE_REAL_SIZE)
+        return 0;
+
+    for (i = 0; i < ios_soft_n; i++)
+        if (ios_va_intersects( lo, hi, ios_soft[i].base, ios_soft[i].size )) return 0;
+    LIST_FOR_EACH_ENTRY( area, &reserved_areas, struct reserved_area, entry )
+    {
+        uintptr_t b = (uintptr_t)area->base;
+        if (b >= hi) break;
+        if (b >= lo || area->size > lo - b) return 0;
+    }
+    return 1;
+}
+
+struct hoi4_recent
+{
+    void *owner;
+    uintptr_t start, end, floor;
+    size_t size;
+    unsigned remaining;
+    unsigned long searches, hits;
+    unsigned long cold, invalidations, stale, guarded, host_error, conflicts, exhausted;
+};
+static struct hoi4_recent hoi4_slots[2];
+
+static void hoi4_forget_lower( const struct file_view *view )
+{
+    unsigned i;
+    uintptr_t base = (uintptr_t)view->base;
+    if (!hoi4_slots[0].floor && !hoi4_slots[1].floor) return;
+    for (i = 0; i < 2; ++i)
+    {
+        struct hoi4_recent *slot = &hoi4_slots[i];
+        if (base < slot->floor && (base >= slot->start || view->size > slot->start - base))
+        {
+            slot->floor = 0;
+            slot->invalidations++;
+        }
+    }
+}
+
+static struct hoi4_recent *hoi4_slot( unsigned type, unsigned vprot, ULONG_PTR low, ULONG_PTR high,
+                                      size_t size, size_t align_mask, int measuring )
+{
+    static unsigned reported;
+    struct hoi4_recent *slot;
+    void *owner;
+    unsigned bit;
+
+    if ((size != 0x210000 && size != 0x110000) || !(owner = hoi4_owner())) return NULL;
+    bit = size == 0x210000 ? 1 : 2;
+    if (low || high || measuring || ios_alloc_ec_code ||
+        align_mask != granularity_mask || !type || (type & ~(MEM_RESERVE | MEM_COMMIT)) ||
+        (vprot & ~(VPROT_READ | VPROT_WRITE | VPROT_COMMITTED)) ||
+        (vprot & (VPROT_READ | VPROT_WRITE)) != (VPROT_READ | VPROT_WRITE))
+    {
+        /* Only one sample per size. Do not log the guest address or image path. */
+        if (!(reported & bit))
+        {
+            int saved = errno;
+            reported |= bit;
+            dprintf( 2, "[hoi4-va] first excluded size=0x%zx type=0x%x vprot=0x%x bounded=%d measuring=%d\n",
+                     size, type, vprot, !!(low || high), measuring );
+            errno = saved;
+        }
+        return NULL;
+    }
+    slot = &hoi4_slots[size == 0x210000];
+    if (slot->owner != owner) *slot = (struct hoi4_recent){ .owner = owner, .size = size };
+    return slot;
+}
+
+/* Query the next host region. A gap is a candidate only. The single
+ * no-replacement attempt below remains authoritative, even after a race.
+ * Unusable replies abort the shortcut. */
+static int hoi4_region( uintptr_t a, uintptr_t end, uintptr_t *after )
+{
+    mach_vm_address_t at = a;
+    mach_vm_size_t n = 0;
+    kern_return_t kr = ios_va_scan_query( &at, &n );
+
+    if (kr == KERN_INVALID_ADDRESS) return 0;
+    if (kr != KERN_SUCCESS || !n || n > UINTPTR_MAX - at || at + n <= a) return -1;
+    if (at >= end) return 0;
+    *after = at + n;
+    return 1;
+}
+
+static void hoi4_remember( struct hoi4_recent *slot, void *start, void *end, void *ptr )
+{
+    uintptr_t a = (uintptr_t)ptr, low = (uintptr_t)start, high = (uintptr_t)end;
+    const uintptr_t g = granularity_mask + 1;
+    unsigned i;
+
+    slot->floor = 0;
+    if (!a || a < low || a >= high || slot->size > high - a || (a & granularity_mask)) return;
+    /* Rewind past guest views and short gaps up to an occupied host
+     * boundary. This includes newly usable gaps when a view is released.
+     * Each step moves down by at least one granule. */
+    for (i = 0; i < HOI4_WALK_LIMIT && a - low >= g; ++i)
+    {
+        struct file_view *v = find_view_range( (void *)(a - g), g );
+        uintptr_t b;
+        if (!v)
+        {
+            int occupied = hoi4_region( a - g, a, &b );
+            if (occupied < 0) return;
+            if (occupied) break;
+            a -= g;
+            continue;
+        }
+        b = (uintptr_t)v->base & ~(uintptr_t)granularity_mask;
+        if (b >= a || b < low) return;
+        a = b;
+    }
+    slot->start = low;
+    slot->end = high;
+    slot->floor = a;
+    slot->remaining = HOI4_HIT_LIMIT;
+}
+
+static void *hoi4_try_recent( struct hoi4_recent *slot, void *start, void *end,
+                              size_t size, int unix_prot, size_t align_mask )
+{
+    uintptr_t a, floor, high = (uintptr_t)end;
+    const uintptr_t g = granularity_mask + 1;
+    uintptr_t after;
+    unsigned i, obstacles = 0;
+
+    if (!slot || size != slot->size || align_mask != granularity_mask) return NULL;
+    if (!slot->floor)
+    {
+        slot->cold++;
+        return NULL;
+    }
+    a = floor = slot->floor;
+    slot->floor = 0;  /* Any miss invalidates this hint. Periodically start over even on hits. */
+    if (!slot->remaining || slot->start != (uintptr_t)start || slot->end != high ||
+        a < slot->start || a >= high || (a & align_mask))
+    {
+        slot->stale++;
+        return NULL;
+    }
+    /* A vacated host region just below the previous boundary is a reason
+     * to rescan. Other host changes are bounded by the short hit budget. */
+    if (a - slot->start >= g && !find_view_range( (void *)(a - g), g ) &&
+        hoi4_region( a - g, a, &after ) != 1)
+    {
+        slot->stale++;
+        return NULL;
+    }
+    for (i = 0; i < HOI4_WALK_LIMIT && size <= high - a; ++i)
+    {
+        struct file_view *v = find_view_range( (void *)a, size );
+        uintptr_t padding;
+        if (v)
+        {
+            uintptr_t base = (uintptr_t)v->base;
+            if (base >= high || v->size > high - base) break;
+            after = base + v->size;
+        }
+        else
+        {
+            int occupied;
+            if (!hoi4_candidate_clear( a, a + size ))
+            {
+                slot->guarded++;
+                return NULL;
+            }
+            occupied = hoi4_region( a, a + size, &after );
+            if (occupied < 0)
+            {
+                slot->host_error++;
+                return NULL;
+            }
+            if (!occupied)
+            {
+                void *ptr = try_map_free_area( (void *)a, (void *)(a + size), g, (void *)a,
+                                               size, unix_prot, NULL );
+                if (!ptr) slot->conflicts++;
+                else if (--slot->remaining) slot->floor = floor;
+                return ptr;
+            }
+            if (++obstacles > HOI4_HOST_LIMIT) break;
+        }
+        /* No aligned start between a and this occupant's end can fit. */
+        padding = (0 - after) & align_mask;
+        if (after <= a || after >= high || padding >= high - after) break;
+        a = after + padding;
+    }
+    slot->exhausted++;
+    return NULL;
+}
+
 static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
                           unsigned int alloc_type, unsigned int vprot,
                           ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask )
@@ -26461,12 +26687,32 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 
         if (start > address_space_start || end < host_addr_space_limit || top_down)
         {
+            int mode = ios_va_interior_mode( alloc_type, vprot, limit_low, limit_high );
+            struct hoi4_recent *hint = hoi4_slot( alloc_type, vprot, limit_low, limit_high,
+                                                  host_size, align_mask, mode );
+            if (hint)
+            {
+                struct ios_af_rec af = ios_af;
+                int saved_errno = errno;
+                hint->searches++;
+                ptr = hoi4_try_recent( hint, start, end, host_size, unix_prot, align_mask );
+                if (ptr) hint->hits++;
+                if (hint->searches == 1 || !(hint->searches % 16384) || (ptr && hint->hits == 1))
+                    dprintf( 2, "[hoi4-va] size=0x%zx searches=%lu hits=%lu remaining=%u walk=4"
+                             " cold=%lu invalidations=%lu stale=%lu guarded=%lu host_error=%lu conflicts=%lu exhausted=%lu\n",
+                             host_size, hint->searches, hint->hits, hint->remaining, hint->cold, hint->invalidations,
+                             hint->stale, hint->guarded, hint->host_error, hint->conflicts, hint->exhausted );
+                /* A declined trial cannot become the full scan's failure
+                 * attribution or change its pressure thresholds. */
+                ios_af = af;
+                errno = saved_errno;
+                if (ptr) goto done;
+            }
             unsigned int tries0 = ios_va_scan_tries;
             unsigned int skips0 = ios_va_scan_skips;
             unsigned int below0 = ios_va_scan_below_floor;
             unsigned int above0 = ios_va_scan_above_ceiling;
 
-            int mode = ios_va_interior_mode( alloc_type, vprot, limit_low, limit_high );
             if (mode)
             {
                 details = (struct ios_va_scan){ .mode = mode, .base = start, .end = end, .size = host_size,
@@ -26474,6 +26720,8 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
                 scan = &details;
             }
             ptr = map_free_area_scanned( start, end, host_size, top_down, unix_prot, align_mask, scan );
+            if (hint && ptr && ios_va_scan_tries - tries0 >= 1024)
+                hoi4_remember( hint, start, end, ptr );
             if (scan)
             {
                 scan->ns = ios_place_now_ns() - scan->ns;
@@ -34153,6 +34401,25 @@ static int ios_exe_name_in_list( const WCHAR *path, size_t len, const char *list
         list = *e ? e + 1 : e;
     }
     return 0;
+}
+
+/* The headless Steam session also runs helpers. Only the game's private
+ * reservations should train or consume this hint. */
+static void *hoi4_owner( void )
+{
+    const char *app = getenv( "MADEIRA_STEAM_HOST_APPID" );
+    const char *enabled;
+    PEB *peb;
+    RTL_USER_PROCESS_PARAMETERS *pp;
+    if (!app || strcmp( app, "394360" )) return NULL;
+    peb = ios_jit_current_peb();
+    if (!peb || !(pp = peb->ProcessParameters) ||
+        pp->ImagePathName.Length % sizeof(WCHAR) ||
+        !ios_exe_name_in_list( pp->ImagePathName.Buffer, pp->ImagePathName.Length / sizeof(WCHAR), "hoi4.exe" ))
+        return NULL;
+    /* Local same-build comparison or rollback, without reinstalling. */
+    enabled = getenv( "MADEIRA_HOI4_RECENT" );
+    return enabled && !strcmp( enabled, "0" ) ? NULL : peb;
 }
 
 /* The floor for a new guest thread stack of the calling pseudo-process. */

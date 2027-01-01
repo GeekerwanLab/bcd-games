@@ -9,6 +9,45 @@ Wine, FEX-Emu, and DXMT are maintained in `GeekerwanLab/wine`, `GeekerwanLab/fex
 > Includes work from BCD by thebcd69 (`https://github.com/thebcd69/bcd-games`) and Madeira
 > by Will Faust (`https://github.com/willfaust/Madeira`).
 
+## 2027-01-01 · Hearts of Iron IV address lookup experiment / 《钢铁雄心 IV》地址查找实验
+
+- Only for Steam 394360 in `hoi4.exe`, remember one lower boundary per size
+  after at least 1,024 failed probes and a successful automatic placement
+  of a 1,088 or 2,112 KiB private read/write region. Walk guest views and
+  host regions in ascending order. Limit the walk to 256 steps, at most 32
+  host obstacles and one no-replacement mapping attempt. Invalid replies,
+  a miss, a lower Wine release in the window, a newly vacant adjacent host
+  boundary or 63 hits triggers a normal search. The hint retains no pages.
+  Other changes to the lower host map may go unseen until the next scan.
+  Explicit addresses, top-down requests, executable mappings and measured
+  interior scans keep their existing paths. Wine stays LGPL-2.1-or-later.
+- 仅在 Steam 394360 的 `hoi4.exe` 自动分配 1,088 或 2,112 KiB 私有读写区域时，
+  经至少 1,024 次失败尝试后成功，才为该大小记录一个查找下界。按地址升序检查
+  Wine 视图和宿主区域，最多走 256 步、跳过 32 个宿主占用区、尝试一次不会覆盖已有
+  映射的分配。查询返回异常、分配失败、窗口内更低
+  的 Wine 视图释放、紧邻下界的宿主区域腾空或连续命中 63 次，均触发完整查找。
+  不保留内存页。其他低地址宿主映射变动可能到下次完整查找才发现。指定地址、
+  从高到低分配、可执行区域和内部扫描测量沿用原路径。Wine 代码保留 LGPL-2.1-or-later。
+- Version 4 follows the stock allocator's current LayerKit preference.
+  It never changes that preference, and reports counts by fallback reason.
+- 第四版按原分配器当前的 LayerKit 范围设置选址。实验代码只读取该设置，
+  另按原因统计回退次数。
+- On this experimental build, add `env.MADEIRA_HOI4_RECENT = 0` to this
+  game's configuration and restart the app for the baseline. Remove that
+  line to test again. Keep `dowser.exe=hoi4.exe` in both runs. The
+  `[hoi4-va]` diagnostic contains counters and flags only.
+- 在实验版的单游戏配置里加入 `env.MADEIRA_HOI4_RECENT = 0` 并重启应用可做原路径对照。
+  删除此行即可恢复实验。两轮均保留 `dowser.exe=hoi4.exe`。新增的 `[hoi4-va]` 诊断
+  只记录计数和请求属性。
+- Mac test / Mac 验证命令 — `python3 -B tests/host/check-hoi4-recent.py`.
+  On macOS, add `--mach` for a bounded synthetic allocation benchmark on the
+  calling process. An M4 iPad Pro ran a new 1936 campaign and two cold
+  reloads using this path, a Steam launch override and per-game memory and
+  texture settings. This tests the combination, not the speedup in isolation.
+  在 macOS 上可加 `--mach`，在测试进程自身的地址空间内测量重复查找。
+  M4 iPad Pro 使用此路径、Steam 启动映射和单游戏内存与纹理配置完成了 1936 新战役
+  开局和两次冷启动读档。结果只验证组合配置，尚未单独量化此改动的提速。
+
 ## 2026-12-28 · Steam RDR2 sessions (GLaDiOS #127)
 
 - In the Wine loader and virtual memory manager, route only the three selected
