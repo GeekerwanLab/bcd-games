@@ -407,7 +407,7 @@ builds = build_tables()
 with tempfile.TemporaryDirectory(prefix='madeira-sc-helper-') as name:
     folder = Path(name)
     source = folder / 'patch.c'
-    source.write_text(PRELUDE + function('static int ios_sc_path_is_helper(') + '\n' + region + '\n' + DRIVER)
+    source.write_text(PRELUDE + function('static int ios_sc_path_is_helper( const WCHAR *path,') + '\n' + region + '\n' + DRIVER)
     binary = folder / 'patch'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-O1',
                     '-fsanitize=address,undefined', '-g', str(source), '-o', str(binary)], check=True)

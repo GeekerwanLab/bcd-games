@@ -254,7 +254,7 @@ def check_build(index, build, folder):
         defines['B_' + name] = d(name)
     flags = ['-D%s=%d' % item for item in defines.items()]
 
-    code = PRELUDE + function('static int ios_sc_path_is_helper(') + '\n' + region + '\n' + padding_c + \
+    code = PRELUDE + function('static int ios_sc_path_is_helper( const WCHAR *path,') + '\n' + region + '\n' + padding_c + \
         SHA_STANDIN + r'''
 static IMAGE_NT_HEADERS nt;
 static IMAGE_SECTION_HEADER sections[2];

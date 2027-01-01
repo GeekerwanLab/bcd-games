@@ -1901,7 +1901,7 @@ static WCHAR *ios_fex_service_env( const RTL_USER_PROCESS_PARAMETERS *parent,
                                    const RTL_USER_PROCESS_PARAMETERS *child, ULONG *env_size )
 {
     static const char *const keys[] = { "FEX_MADEIRA_HOST_CORES", "FEX_MADEIRA_HOSTPROBE" };
-    const char *value, *mode;
+    const char *value, *mode, *app_id;
     unsigned int offset, added;
     SIZE_T len;
     WCHAR *copy;
@@ -1914,7 +1914,8 @@ static WCHAR *ios_fex_service_env( const RTL_USER_PROCESS_PARAMETERS *parent,
                             "services.exe" )) return NULL;
 
     /* The app ID alone can outlive a Steam launch. Exclude standalone installers. */
-    if (!(value = getenv( "MADEIRA_STEAM_HOST_APPID" )) || strcmp( value, "1174180" ) ||
+    if (!(app_id = getenv( "MADEIRA_STEAM_HOST_APPID" )) ||
+        (strcmp( app_id, "1174180" ) && strcmp( app_id, "3240220" )) ||
         !(value = getenv( "MADEIRA_DOCK_SESSION" )) || strcmp( value, "1" ) ||
         !(value = getenv( "MADEIRA_STEAM_HOST_LAUNCH" )) || strcmp( value, "1" ) ||
         !(value = getenv( "MADEIRA_EXE" )) || strcmp( value, "explorer.exe" ) ||
@@ -1926,7 +1927,7 @@ static WCHAR *ios_fex_service_env( const RTL_USER_PROCESS_PARAMETERS *parent,
     offset = mode[0] == '2';
     copy = ios_env_with( child->Environment, keys + offset, mode[0] == '3' ? 2 : 1, getenv, &len, &added );
     if (copy) *env_size = len * sizeof(WCHAR);
-    dprintf( 2, "[fex-host] mode=%c added=%u\n", mode[0], added << offset );
+    dprintf( 2, "[fex-host] mode=%c added=%u steam=%s\n", mode[0], added << offset, app_id );
     return copy;
 }
 
