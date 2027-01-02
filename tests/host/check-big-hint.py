@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified by GeekerwanLab for GLaDiOS on 2027-01-02. Cover Uncharted 64 GB area relocation and 64 MB slots.
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
@@ -213,6 +214,80 @@ int main(void)
         }
         EXPECT(!ios_big_hint_site_matches(6, ios_big_hint_tlou_sites[0].old), "there is no seventh site");
     }
+    /* Uncharted: Legacy of Thieves Collection (64 GB area, je, 4 exes x 8 sites, 1024 slots of 64 MB) */
+    {
+        static const unsigned char u4_loop[IOS_BIG_HINT_TLOU_LEN] = {
+            0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+            0x48, 0xc1, 0xe3, 0x24,
+            0x41, 0xb9, 0x04, 0x00, 0x00, 0x00,
+            0x48, 0x03, 0x1d, 0xb3, 0xa9, 0xa0, 0x01,
+            0x41, 0xb8, 0x00, 0x20, 0x00, 0x00,
+            0x48, 0x8b, 0xcb,
+            0xff, 0x15, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x3b, 0xc3, 0x74 };
+        unsigned char bad[IOS_BIG_HINT_TLOU_LEN];
+        uint64_t g = 0, seen[IOS_BIG_HINT_MAX_SLOTS / 64] = { 0 };
+        unsigned k, p;
+        EXPECT(ios_big_hint_uncharted_loop(u4_loop, 0x1414fa44cULL, &g) && g == 0x142f04df0ULL,
+               "Uncharted reserve loop is recognised and its global resolved");
+        for (k = 0; k < IOS_BIG_HINT_TLOU_LEN; k++)
+        {
+            char what[80];
+            if (k >= 23 && k <= 26) continue;
+            if (k >= 38 && k <= 41) continue;
+            for (i = 0; i < IOS_BIG_HINT_TLOU_LEN; i++) bad[i] = u4_loop[i];
+            bad[k] ^= 0x01;
+            snprintf(what, sizeof what, "Uncharted loop with byte %u changed is not taken", k);
+            EXPECT(!ios_big_hint_uncharted_loop(bad, 0x1414fa44cULL, &g), what);
+        }
+        EXPECT(ios_big_hint_uncharted_seed(0x7400000000ULL) + IOS_BIG_HINT_UNCHARTED_SIZE == 0x7400000000ULL,
+               "Uncharted seed makes try 1 ask for the moved base");
+        EXPECT(ios_big_hint_uncharted_seed(0x7400000000ULL) != 0x1000000000ULL,
+               "Uncharted try 0 no longer asks for 64 GB");
+        EXPECT(ios_big_hint_uncharted_profile_for(0x14fa44cu) && ios_big_hint_uncharted_profile_for(0x14ff47cu)
+               && ios_big_hint_uncharted_profile_for(0x15ce8acu) && ios_big_hint_uncharted_profile_for(0x15d369cu),
+               "all four Uncharted executable profiles are registered");
+        EXPECT(!ios_big_hint_uncharted_profile_for(0x3b3d89u) && !ios_big_hint_uncharted_profile_for(0x1234u),
+               "unknown loop return RVAs are rejected");
+        for (p = 0; p < 4; p++)
+        {
+            const struct ios_big_hint_uncharted_profile *prof = &ios_big_hint_uncharted_profiles[p];
+            for (k = 0; k < 8; k++)
+            {
+                const struct ios_big_hint_site *s = &prof->sites[k];
+                uint8_t sb[7];
+                unsigned j;
+                EXPECT(s->at < s->len && s->len <= 7, "Uncharted site byte lies inside its instruction");
+                EXPECT(ios_big_hint_uncharted_site_matches(prof, k, s->old), "Uncharted site matches its own bytes");
+                for (j = 0; j < s->len; j++) sb[j] = s->old[j];
+                sb[s->at] = s->new_byte;
+                EXPECT(!ios_big_hint_uncharted_site_matches(prof, k, sb), "Uncharted patched site does not match again");
+                sb[s->at] = (uint8_t)(s->old[s->at] ^ 0x01);
+                EXPECT(!ios_big_hint_uncharted_site_matches(prof, k, sb), "Uncharted modified site is rejected");
+                EXPECT(s->old[s->at] == (k == 2 ? 0x3f : 0x1e) && s->new_byte == (k == 2 ? 0x03 : 0x1a),
+                       "Uncharted shifts go 30 -> 26, mask 0x3fffffff -> 0x03ffffff");
+            }
+            EXPECT(!ios_big_hint_uncharted_site_matches(prof, 8, prof->sites[0].old), "there is no ninth Uncharted site");
+        }
+        EXPECT(ios_big_hint_area_slot(0x7400000000ULL, IOS_BIG_HINT_UNCHARTED_SLOTS, 0x7400000000ULL, 26) == 0,
+               "Uncharted slot 0");
+        EXPECT(ios_big_hint_area_slot(0x7400000000ULL, IOS_BIG_HINT_UNCHARTED_SLOTS, 0x7bffffffffULL, 26) == 511,
+               "Uncharted last real slot in a 32 GB block is 511");
+        EXPECT(ios_big_hint_area_slot(0x7400000000ULL, IOS_BIG_HINT_UNCHARTED_SLOTS, 0x7c00000000ULL, 26) == 512,
+               "Uncharted arena start is slot 512 (triggers OUT OF ROOM)");
+        EXPECT(ios_big_hint_area_slot(0x7400000000ULL, IOS_BIG_HINT_UNCHARTED_SLOTS, 0x83ffffffffULL, 26) == 1023,
+               "Uncharted last slot is 1023");
+        EXPECT(ios_big_hint_area_slot(0x7400000000ULL, IOS_BIG_HINT_UNCHARTED_SLOTS, 0x8400000000ULL, 26) == -1,
+               "Uncharted past 64 GB is outside the area");
+        EXPECT(ios_big_hint_area_slot(0x7400000000ULL, IOS_BIG_HINT_UNCHARTED_UNPATCHED_SLOTS, 0x7c00000000ULL, 30) == 32,
+               "Uncharted unpatched 1 GB slots: arena start is slot 32");
+        EXPECT(ios_big_hint_slot_first_n(seen, IOS_BIG_HINT_UNCHARTED_SLOTS, 512) == 1
+               && ios_big_hint_slot_first_n(seen, IOS_BIG_HINT_UNCHARTED_SLOTS, 512) == 0,
+               "Uncharted seen bitmap tracks slot 512");
+        EXPECT(ios_big_hint_slot_first_n(seen, IOS_BIG_HINT_UNCHARTED_SLOTS, 1023) == 1
+               && ios_big_hint_slot_first_n(seen, IOS_BIG_HINT_UNCHARTED_SLOTS, 1024) == -1,
+               "Uncharted seen bitmap tracks slot 1023 and rejects 1024");
+    }
     if (!fails) printf("header-ok\n");
     return fails != 0;
 }
@@ -314,10 +389,11 @@ if has_b:
     mv = text[text.find("static int ios_big_hint_tlou_move( uint64_t h, SIZE_T size, int mode )"):]
     mv = mv[:mv.find("\n}\n") + 3]
     check("mode 2 moves only try 0 of the recognised loop (hint 64 GB, 512 GB, rdi 0, the global holding the hint), once per process",
-          "if (size != 0x8000000000ULL || h != 0x1000000000ULL) return 0;" in mv
+          "if (h != 0x1000000000ULL || (size != 0x8000000000ULL && !is_uncharted)) return 0;" in mv
           and "if (ios_big_hint_reloc_base && ios_big_hint_reloc_owner == IOS_BIG_HINT_OWNER) return 0;" in mv
           and "if (!ios_big_hint_guest( &ret, &rdi ) || rdi != 0) return 0;" in mv
-          and "if (!ios_big_hint_tlou_loop( code, ret, &global )) return 0;" in mv
+          and "ios_big_hint_tlou_loop( code, ret, &global )" in mv
+          and "ios_big_hint_uncharted_loop( code, ret, &global )" in mv
           and "if (ios_safe_read64( global, &cur ) || cur != h) return 0;" in mv, mv[:900])
     check("...reserves a real 4 GB-aligned block in BCD's part of the map first (build 644: 32 GB down to 6), top down below the emulator's arena",
           "{ 32ULL << 30, 28ULL << 30, 24ULL << 30, 20ULL << 30, 16ULL << 30, 12ULL << 30, 8ULL << 30, 6ULL << 30 }" in mv
@@ -325,7 +401,8 @@ if has_b:
           and "allocate_virtual_memory( &b, &len, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE, (ULONG_PTR)IOS_BIG_HINT_REAL,\n"
               "                                               hi, 0x100000000ULL, 0 );" in mv, mv)
     check("...writes the seed with mach_vm_write and gives the block back when that fails",
-          "seed = ios_big_hint_tlou_seed( (uint64_t)(uintptr_t)b );" in mv and "mach_vm_write( mach_task_self(), (mach_vm_address_t)global" in mv
+          "seed = is_uncharted ? ios_big_hint_uncharted_seed( (uint64_t)(uintptr_t)b ) : ios_big_hint_tlou_seed( (uint64_t)(uintptr_t)b );" in mv
+          and "mach_vm_write( mach_task_self(), (mach_vm_address_t)global" in mv
           and "NtFreeVirtualMemory( NtCurrentProcess(), &fb, &z, MEM_RELEASE );" in mv, mv)
     check("the grant refuses try 0 (-1) and answers try 1 at the moved base, the real part recorded (modes 2 and 3)",
           "if (mode >= 2 && ios_big_hint_tlou_move( h, size, mode )) return -1;" in grant
@@ -348,9 +425,9 @@ if has_b:
     check("build 645: the emulator's own commits get no slot (no log line, no end), checked outside the table's lock",
           "if (slot >= 0 && ios_big_hint_emulator_own( a, size )) slot = -1;" in cm
           and cm.find("pthread_mutex_unlock( &ios_big_hint_lock );") < cm.find("ios_big_hint_emulator_own( a, size )")
-          < cm.find("first = ios_big_hint_slot_first(") < cm.find("[big-hint] r644 slot"), cm[:2500])
-    check("build 644: the first commit in each 1 GB slot of the moved area is logged once (capped at 64 lines, its own counter)",
-          "first = ios_big_hint_slot_first( ios_big_hint_slot_seen, slot );" in cm
+          < cm.find("first = ios_big_hint_slot_first_n(") < cm.find("[big-hint] r644 slot"), cm[:2500])
+    check("build 644: the first commit in each slot of the moved area is logged once (capped at 64 lines, its own counter)",
+          "first = ios_big_hint_slot_first_n( ios_big_hint_slot_seen, max_slots, slot );" in cm
           and "__atomic_fetch_add( &ios_big_hint_slot_said, 1, __ATOMIC_RELAXED ) < 64" in cm
           and "[big-hint] r644 slot %d (%p) first commit" in cm and "ios_big_hint_reloc_owner == owner" in cm, cm[:1500])
     oor = cm[cm.find("if (!ios_big_hint_foreign( a, size, owner )) return 0;"):]
@@ -363,7 +440,9 @@ if has_b:
     pk = text[text.find("static int ios_big_hint_poke( uint64_t addr, uint8_t v )"):]
     pk = pk[:pk.find("\n}\n") + 3]
     check("build 646, mode 3: the slots shrink only in mode 3, once the move succeeded, and the shift follows only a full patch",
-          "if (mode == 3 && ios_big_hint_tlou_small_slots( ret )) ios_big_hint_slot_shift = IOS_BIG_HINT_TLOU_SMALL_SHIFT;" in mv
+          "ios_big_hint_tlou_small_slots( ret )" in mv and "ios_big_hint_uncharted_small_slots( ret )" in mv
+          and "ios_big_hint_slot_shift = IOS_BIG_HINT_TLOU_SMALL_SHIFT;" in mv
+          and "ios_big_hint_slot_shift = IOS_BIG_HINT_UNCHARTED_SMALL_SHIFT;" in mv
           and mv.find("ios_big_hint_reloc_owner = IOS_BIG_HINT_OWNER;") < mv.find("ios_big_hint_tlou_small_slots( ret )")
           and "static unsigned ios_big_hint_slot_shift = IOS_BIG_HINT_TLOU_SLOT_SHIFT;" in text, mv)
     check("...only in the exe the sites were read from: the loop's return at its rva inside the main image, every site's bytes checked first",
@@ -379,9 +458,16 @@ if has_b:
           < pk.find("NtProtectVirtualMemory( NtCurrentProcess(), &base, &len, old, &tmp );")
           and "return ios_safe_read( (uintptr_t)addr, &back, 1 ) && back == v;" in pk, pk)
     check("...the slot log and the out-of-room line follow the slot size",
-          "slot = ios_big_hint_tlou_slot( ios_big_hint_reloc_base, a, ios_big_hint_slot_shift );" in cm
+          "slot = ios_big_hint_area_slot( ios_big_hint_reloc_base, max_slots, a, ios_big_hint_slot_shift );" in cm
           and "(ios_big_hint_reloc_len >> ios_big_hint_slot_shift) - 1, (1u << ios_big_hint_slot_shift) >> 20" in cm
           and "(1u << ios_big_hint_slot_shift) >> 20 );" in cm[cm.find("r644 OUT OF ROOM"):], cm[-2500:])
+    us = text[text.find("static int ios_big_hint_uncharted_small_slots( uint64_t ret )"):]
+    us = us[:us.find("\n}\n") + 3]
+    check("Uncharted mode 3 patches all eight sites or none and rolls back on write failure",
+          "ios_big_hint_uncharted_profile_for( ret - image )" in us
+          and us.find("ios_big_hint_uncharted_site_matches( p, i, got )") < us.find("ios_big_hint_poke(")
+          and "while (done--) ios_big_hint_poke( image + t[done].rva + t[done].at, t[done].old[t[done].at] );" in us
+          and "if (done < 8)" in us and "[big-hint] Uncharted SLOTS" in us, us)
     # the six sites against the exe itself, when the owner's copy is on this Mac (never in the repository)
     exe = Path.home() / "madeira-local/intake/analysis/tlou1-2026-11-07/exe/tlou-i-l.exe"
     if exe.exists():
