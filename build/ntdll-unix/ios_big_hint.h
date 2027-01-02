@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2027-01-02. Uncharted 64 GB area relocation and 64 MB slots. */
 /* Reservations this address space can never hold, answered with their hint (round 634; env.MADEIRA_BIG_HINT_EXACT, default off)
  *
  * SPDX-License-Identifier: GPL-3.0-only
@@ -234,6 +235,148 @@ static inline int ios_big_hint_slot_first( uint64_t seen[IOS_BIG_HINT_TLOU_SLOTS
     uint64_t bit;
 
     if (slot < 0 || slot >= IOS_BIG_HINT_TLOU_SLOTS) return -1;
+    bit = 1ULL << (slot & 63);
+    if (seen[slot >> 6] & bit) return 0;
+    seen[slot >> 6] |= bit;
+    return 1;
+}
+
+/* Uncharted: Legacy of Thieves Collection (Steam 1659420; u4.exe, u4-l.exe, tll.exe, tll-l.exe, buildID 11603225):
+ * the same Naughty Dog Memory::FindAvailableVirtualMemoryStartAddress allocator as The Last of Us Part I, except
+ * the area is 64 GB (shl rbx, 0x24; 16 tries at 0x1000000000 + n * 0x1000000000), the loop jumps on success
+ * (cmp rax, rbx; je), the slot bitmap holds 2048 bits (0x100 bytes), and each exe has eight slot-size instructions
+ * (seven shifts 30 -> 26 and one mask 0x3fffffff -> 0x03ffffff). With 64 MB slots, the 64 GB area is 1024 slots,
+ * so a 32 GB real block holds slots 0..511 and slot 512+ hits the OUT OF ROOM guard cleanly. */
+#define IOS_BIG_HINT_UNCHARTED_HINT            0x1000000000ULL   /* 64 GB */
+#define IOS_BIG_HINT_UNCHARTED_SIZE            0x1000000000ULL   /* 64 GB */
+#define IOS_BIG_HINT_UNCHARTED_SLOT_SHIFT      30
+#define IOS_BIG_HINT_UNCHARTED_SMALL_SHIFT     26                /* 64 MB */
+#define IOS_BIG_HINT_UNCHARTED_UNPATCHED_SLOTS 64                /* 64 GB / 1 GB */
+#define IOS_BIG_HINT_UNCHARTED_SLOTS           1024              /* 64 GB / 64 MB */
+#define IOS_BIG_HINT_MAX_SLOTS                 1024
+
+static inline int ios_big_hint_uncharted_loop( const unsigned char *code, uint64_t ret, uint64_t *global )
+{
+    static const unsigned char head[] = { 0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,   /* movabs rdx, 0x1000000000 */
+                                          0x48, 0xc1, 0xe3, 0x24,                                       /* shl rbx, 0x24 */
+                                          0x41, 0xb9, 0x04, 0x00, 0x00, 0x00,                           /* mov r9d, 4 */
+                                          0x48, 0x03, 0x1d };                                           /* add rbx, [rip + d] */
+    static const unsigned char mid[] = { 0x41, 0xb8, 0x00, 0x20, 0x00, 0x00,                            /* mov r8d, 0x2000 (MEM_RESERVE) */
+                                         0x48, 0x8b, 0xcb,                                              /* mov rcx, rbx */
+                                         0xff, 0x15 };                                                  /* call [rip + e] */
+    static const unsigned char tail[] = { 0x48, 0x3b, 0xc3, 0x74 };                                     /* cmp rax, rbx; je */
+    unsigned i;
+    int32_t d;
+    uint64_t start = ret - IOS_BIG_HINT_TLOU_BEFORE;
+
+    if (ret < IOS_BIG_HINT_TLOU_BEFORE) return 0;
+    for (i = 0; i < sizeof(head); i++) if (code[i] != head[i]) return 0;
+    for (i = 0; i < sizeof(mid); i++) if (code[27 + i] != mid[i]) return 0;
+    for (i = 0; i < sizeof(tail); i++) if (code[IOS_BIG_HINT_TLOU_BEFORE + i] != tail[i]) return 0;
+    d = (int32_t)((uint32_t)code[23] | (uint32_t)code[24] << 8 | (uint32_t)code[25] << 16 | (uint32_t)code[26] << 24);
+    *global = start + 27 + (uint64_t)(int64_t)d;
+    return 1;
+}
+
+static inline uint64_t ios_big_hint_uncharted_seed( uint64_t base )
+{
+    return base - IOS_BIG_HINT_UNCHARTED_SIZE;
+}
+
+struct ios_big_hint_uncharted_profile
+{
+    const char *name;
+    uint32_t loop_ret;
+    struct ios_big_hint_site sites[8];
+};
+
+static const struct ios_big_hint_uncharted_profile ios_big_hint_uncharted_profiles[4] =
+{
+    {
+        "u4.exe", 0x14fa44cu,
+        {
+            { 0x14fa64a, 4, { 0x48, 0xc1, 0xef, 0x1e }, 3, 0x1a },
+            { 0x14fa69a, 4, { 0x48, 0xc1, 0xe3, 0x1e }, 3, 0x1a },
+            { 0x14fa6e2, 7, { 0x48, 0xf7, 0xc1, 0xff, 0xff, 0xff, 0x3f }, 6, 0x03 },
+            { 0x14fa737, 4, { 0x48, 0xc1, 0xef, 0x1e }, 3, 0x1a },
+            { 0x14fa742, 4, { 0x48, 0xc1, 0xe8, 0x1e }, 3, 0x1a },
+            { 0x14fa86a, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+            { 0x1a786f9, 4, { 0x48, 0xc1, 0xe9, 0x1e }, 3, 0x1a },
+            { 0x2099bd2, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+        }
+    },
+    {
+        "u4-l.exe", 0x14ff47cu,
+        {
+            { 0x14ff67a, 4, { 0x48, 0xc1, 0xef, 0x1e }, 3, 0x1a },
+            { 0x14ff6ca, 4, { 0x48, 0xc1, 0xe3, 0x1e }, 3, 0x1a },
+            { 0x14ff712, 7, { 0x48, 0xf7, 0xc1, 0xff, 0xff, 0xff, 0x3f }, 6, 0x03 },
+            { 0x14ff767, 4, { 0x48, 0xc1, 0xef, 0x1e }, 3, 0x1a },
+            { 0x14ff77b, 4, { 0x48, 0xc1, 0xe8, 0x1e }, 3, 0x1a },
+            { 0x14ff8aa, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+            { 0x1a7f767, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+            { 0x20a2d02, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+        }
+    },
+    {
+        "tll.exe", 0x15ce8acu,
+        {
+            { 0x15ceaaa, 4, { 0x48, 0xc1, 0xef, 0x1e }, 3, 0x1a },
+            { 0x15ceafa, 4, { 0x48, 0xc1, 0xe3, 0x1e }, 3, 0x1a },
+            { 0x15ceb42, 7, { 0x48, 0xf7, 0xc1, 0xff, 0xff, 0xff, 0x3f }, 6, 0x03 },
+            { 0x15ceb97, 4, { 0x48, 0xc1, 0xef, 0x1e }, 3, 0x1a },
+            { 0x15ceba2, 4, { 0x48, 0xc1, 0xe8, 0x1e }, 3, 0x1a },
+            { 0x15cecca, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+            { 0x1b7e5a9, 4, { 0x48, 0xc1, 0xe9, 0x1e }, 3, 0x1a },
+            { 0x21d9362, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+        }
+    },
+    {
+        "tll-l.exe", 0x15d369cu,
+        {
+            { 0x15d389a, 4, { 0x48, 0xc1, 0xef, 0x1e }, 3, 0x1a },
+            { 0x15d38ea, 4, { 0x48, 0xc1, 0xe3, 0x1e }, 3, 0x1a },
+            { 0x15d3932, 7, { 0x48, 0xf7, 0xc1, 0xff, 0xff, 0xff, 0x3f }, 6, 0x03 },
+            { 0x15d3987, 4, { 0x48, 0xc1, 0xef, 0x1e }, 3, 0x1a },
+            { 0x15d399b, 4, { 0x48, 0xc1, 0xe8, 0x1e }, 3, 0x1a },
+            { 0x15d3aca, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+            { 0x1b853e7, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+            { 0x21e2372, 4, { 0x48, 0xc1, 0xea, 0x1e }, 3, 0x1a },
+        }
+    },
+};
+
+static inline const struct ios_big_hint_uncharted_profile *ios_big_hint_uncharted_profile_for( uint64_t ret_rva )
+{
+    unsigned i;
+
+    for (i = 0; i < sizeof(ios_big_hint_uncharted_profiles) / sizeof(ios_big_hint_uncharted_profiles[0]); i++)
+        if (ios_big_hint_uncharted_profiles[i].loop_ret == ret_rva) return &ios_big_hint_uncharted_profiles[i];
+    return 0;
+}
+
+static inline int ios_big_hint_uncharted_site_matches( const struct ios_big_hint_uncharted_profile *p, unsigned i,
+                                                       const uint8_t *got )
+{
+    unsigned k;
+
+    if (!p || i >= 8) return 0;
+    for (k = 0; k < p->sites[i].len; k++)
+        if (got[k] != p->sites[i].old[k]) return 0;
+    return 1;
+}
+
+static inline int ios_big_hint_area_slot( uint64_t base, unsigned max_slots, uint64_t addr, unsigned shift )
+{
+    if (!max_slots || addr < base || addr - base >= ((uint64_t)max_slots << shift)) return -1;
+    return (int)((addr - base) >> shift);
+}
+
+static inline int ios_big_hint_slot_first_n( uint64_t seen[IOS_BIG_HINT_MAX_SLOTS / 64], unsigned max_slots, int slot )
+{
+    uint64_t bit;
+
+    if (slot < 0 || max_slots > IOS_BIG_HINT_MAX_SLOTS || (unsigned)slot >= max_slots) return -1;
     bit = 1ULL << (slot & 63);
     if (seen[slot >> 6] & bit) return 0;
     seen[slot >> 6] |= bit;

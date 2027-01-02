@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2027-01-02. Uncharted 64 GB area relocation and 64 MB slots. LGPL-2.1-or-later. */
 /* Modified 2027-01-01 for the HOI4 address placement experiment. LGPL-2.1-or-later. */
 /* Modified by GeekerwanLab for GLaDiOS on 2026-12-31. Private high x64 pages. LGPL-2.1-or-later. */
 /* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Protect pool headroom and swap returns. LGPL-2.1-or-later. */
@@ -40416,8 +40417,9 @@ static uint64_t ios_big_hint_first_view( uint64_t addr, uint64_t end )
 
 /* Build 635 (env.MADEIRA_BIG_HINT_EXACT = 2): The Last of Us Part I's area base moved (ios_big_hint.h, ios_big_hint_tlou_loop). The base BCD
  * chose, the length of the real reservation waiting there, and the process; set once, at try 0 of the game's loop. */
-static uint64_t ios_big_hint_reloc_base, ios_big_hint_reloc_len;
+static uint64_t ios_big_hint_reloc_base, ios_big_hint_reloc_len, ios_big_hint_reloc_size;
 static uintptr_t ios_big_hint_reloc_owner;
+static unsigned ios_big_hint_reloc_slots = IOS_BIG_HINT_TLOU_SLOTS;
 
 /* The guest's state at this call (the emulator's saved registers: [jumbo-code] reads the same places): the word on top of the stack (the
  * return address into the program) and rdi. 0 when there is no emulator state. */
@@ -40511,18 +40513,61 @@ static int ios_big_hint_tlou_small_slots( uint64_t ret )
     return 1;
 }
 
+static int ios_big_hint_uncharted_small_slots( uint64_t ret )
+{
+    const struct ios_big_hint_uncharted_profile *p;
+    const struct ios_big_hint_site *t;
+    uint8_t got[7];
+    PEB *peb = NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL;
+    uint64_t image = peb ? (uint64_t)(uintptr_t)peb->ImageBaseAddress : 0;
+    unsigned i, done = 0;
+
+    if (!image || ret < image || !(p = ios_big_hint_uncharted_profile_for( ret - image )))
+    {
+        dprintf( 2, "[big-hint] Uncharted SLOTS left at 1 GB: the loop's return %p (rva 0x%llx) is not a known exe/version "
+                    "(main image %p)\n", (void *)(uintptr_t)ret,
+                 image && ret >= image ? (unsigned long long)(ret - image) : 0ULL, (void *)(uintptr_t)image );
+        return 0;
+    }
+    t = p->sites;
+    for (i = 0; i < 8; i++)
+        if (!ios_safe_read( (uintptr_t)(image + t[i].rva), got, t[i].len ) || !ios_big_hint_uncharted_site_matches( p, i, got ))
+        {
+            dprintf( 2, "[big-hint] Uncharted SLOTS left at 1 GB: %s site %u (rva 0x%x) does not hold the expected instruction\n",
+                     p->name, i, t[i].rva );
+            return 0;
+        }
+    for (i = 0; i < 8; i++, done++)
+        if (!ios_big_hint_poke( image + t[i].rva + t[i].at, t[i].new_byte )) break;
+    if (done < 8)
+    {
+        while (done--) ios_big_hint_poke( image + t[done].rva + t[done].at, t[done].old[t[done].at] );
+        dprintf( 2, "[big-hint] Uncharted SLOTS left at 1 GB: %s site %u (rva 0x%x) could not be written; the ones before it "
+                    "were put back\n", p->name, i, t[i].rva );
+        return 0;
+    }
+    dprintf( 2, "[big-hint] Uncharted SLOTS of %u MB: %s eight slot-size instructions patched (image %p); its %u slots are %u GB\n",
+             (1u << IOS_BIG_HINT_UNCHARTED_SMALL_SHIFT) >> 20, p->name, (void *)(uintptr_t)image,
+             IOS_BIG_HINT_UNCHARTED_SLOTS, ((unsigned)IOS_BIG_HINT_UNCHARTED_SLOTS << (IOS_BIG_HINT_UNCHARTED_SMALL_SHIFT - 20)) >> 10 );
+    return 1;
+}
+
+static uint64_t ios_big_hint_slot_seen[IOS_BIG_HINT_MAX_SLOTS / 64];
+static unsigned ios_big_hint_slot_said;
+
 static int ios_big_hint_tlou_move( uint64_t h, SIZE_T size, int mode )
 {
     static const uint64_t lens[] = { 32ULL << 30, 28ULL << 30, 24ULL << 30, 20ULL << 30, 16ULL << 30, 12ULL << 30, 8ULL << 30, 6ULL << 30 };
     unsigned char code[IOS_BIG_HINT_TLOU_LEN];
     uint64_t ret = 0, rdi = 1, global = 0, cur = 0, seed;
+    int is_uncharted = (size == IOS_BIG_HINT_UNCHARTED_SIZE);
     unsigned i;
 
-    if (size != 0x8000000000ULL || h != 0x1000000000ULL) return 0;
+    if (h != 0x1000000000ULL || (size != 0x8000000000ULL && !is_uncharted)) return 0;
     if (ios_big_hint_reloc_base && ios_big_hint_reloc_owner == IOS_BIG_HINT_OWNER) return 0;   /* once per process */
     if (!ios_big_hint_guest( &ret, &rdi ) || rdi != 0) return 0;
     if (!ios_safe_read( (uintptr_t)(ret - IOS_BIG_HINT_TLOU_BEFORE), code, sizeof(code) )) return 0;
-    if (!ios_big_hint_tlou_loop( code, ret, &global )) return 0;
+    if (is_uncharted ? !ios_big_hint_uncharted_loop( code, ret, &global ) : !ios_big_hint_tlou_loop( code, ret, &global )) return 0;
     if (ios_safe_read64( global, &cur ) || cur != h) return 0;
     for (i = 0; i < sizeof(lens) / sizeof(lens[0]); i++)
     {
@@ -40532,7 +40577,7 @@ static int ios_big_hint_tlou_move( uint64_t h, SIZE_T size, int mode )
         NTSTATUS rs = allocate_virtual_memory( &b, &len, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE, (ULONG_PTR)IOS_BIG_HINT_REAL,
                                                hi, 0x100000000ULL, 0 );
         if (rs || !b) continue;
-        seed = ios_big_hint_tlou_seed( (uint64_t)(uintptr_t)b );
+        seed = is_uncharted ? ios_big_hint_uncharted_seed( (uint64_t)(uintptr_t)b ) : ios_big_hint_tlou_seed( (uint64_t)(uintptr_t)b );
         if (mach_vm_write( mach_task_self(), (mach_vm_address_t)global, (vm_offset_t)&seed, sizeof(seed) ) != KERN_SUCCESS)
         {
             SIZE_T z = 0;
@@ -40541,14 +40586,45 @@ static int ios_big_hint_tlou_move( uint64_t h, SIZE_T size, int mode )
             dprintf( 2, "[big-hint] r635 MOVE refused: the game's base at %p cannot be written (the exact answer stands)\n", (void *)(uintptr_t)global );
             return 0;
         }
+        pthread_mutex_lock( &ios_big_hint_lock );
+        memset( ios_big_hint_slot_seen, 0, sizeof(ios_big_hint_slot_seen) );
+        ios_big_hint_slot_said = 0;
         ios_big_hint_reloc_base = (uint64_t)(uintptr_t)b;
         ios_big_hint_reloc_len = len;
+        ios_big_hint_reloc_size = is_uncharted ? IOS_BIG_HINT_UNCHARTED_SIZE : 0x8000000000ULL;
         ios_big_hint_reloc_owner = IOS_BIG_HINT_OWNER;
-        if (mode == 3 && ios_big_hint_tlou_small_slots( ret )) ios_big_hint_slot_shift = IOS_BIG_HINT_TLOU_SMALL_SHIFT;
-        dprintf( 2, "[big-hint] r635 MOVE The Last of Us Part I's area: try 0 at %p refused; its base (global %p, loop at %p) now gives %p, "
-                    "where %llu MB are reserved for it; the rest of its 512 GB is on paper\n",
-                 (void *)(uintptr_t)h, (void *)(uintptr_t)global, (void *)(uintptr_t)(ret - IOS_BIG_HINT_TLOU_BEFORE), b,
-                 (unsigned long long)(len >> 20) );
+        ios_big_hint_slot_shift = is_uncharted ? IOS_BIG_HINT_UNCHARTED_SLOT_SHIFT : IOS_BIG_HINT_TLOU_SLOT_SHIFT;
+        ios_big_hint_reloc_slots = is_uncharted ? IOS_BIG_HINT_UNCHARTED_UNPATCHED_SLOTS : IOS_BIG_HINT_TLOU_SLOTS;
+        pthread_mutex_unlock( &ios_big_hint_lock );
+        if (mode == 3)
+        {
+            if (is_uncharted)
+            {
+                if (ios_big_hint_uncharted_small_slots( ret ))
+                {
+                    pthread_mutex_lock( &ios_big_hint_lock );
+                    ios_big_hint_slot_shift = IOS_BIG_HINT_UNCHARTED_SMALL_SHIFT;
+                    ios_big_hint_reloc_slots = IOS_BIG_HINT_UNCHARTED_SLOTS;
+                    pthread_mutex_unlock( &ios_big_hint_lock );
+                }
+            }
+            else if (ios_big_hint_tlou_small_slots( ret ))
+            {
+                pthread_mutex_lock( &ios_big_hint_lock );
+                ios_big_hint_slot_shift = IOS_BIG_HINT_TLOU_SMALL_SHIFT;
+                pthread_mutex_unlock( &ios_big_hint_lock );
+            }
+        }
+        if (is_uncharted)
+            dprintf( 2, "[big-hint] r635 MOVE Uncharted's area: try 0 at %p refused; its base (global %p, loop at %p) now gives %p, "
+                        "where %llu MB are reserved for it; the rest of its 64 GB is on paper\n",
+                     (void *)(uintptr_t)h, (void *)(uintptr_t)global, (void *)(uintptr_t)(ret - IOS_BIG_HINT_TLOU_BEFORE), b,
+                     (unsigned long long)(len >> 20) );
+        else
+            dprintf( 2, "[big-hint] r635 MOVE The Last of Us Part I's area: try 0 at %p refused; its base (global %p, loop at %p) now gives %p, "
+                        "where %llu MB are reserved for it; the rest of its 512 GB is on paper\n",
+                     (void *)(uintptr_t)h, (void *)(uintptr_t)global, (void *)(uintptr_t)(ret - IOS_BIG_HINT_TLOU_BEFORE), b,
+                     (unsigned long long)(len >> 20) );
         return 1;
     }
     dprintf( 2, "[big-hint] r635 MOVE refused: no 6 GB block left in BCD's part of the map (the exact answer stands)\n" );
@@ -40569,7 +40645,8 @@ static int ios_big_hint_grant( void *hint, SIZE_T size, ULONG protect )
     if (!(mode = ios_big_hint_enabled())) return 0;
     real = IOS_BIG_HINT_REAL;
     if (mode >= 2 && ios_big_hint_tlou_move( h, size, mode )) return -1;
-    if (mode >= 2 && ios_big_hint_reloc_base && h == ios_big_hint_reloc_base && size == 0x8000000000ULL
+    if (mode >= 2 && ios_big_hint_reloc_base && h == ios_big_hint_reloc_base
+        && size == (ios_big_hint_reloc_size ? ios_big_hint_reloc_size : 0x8000000000ULL)
         && IOS_BIG_HINT_OWNER == ios_big_hint_reloc_owner)
     {
         /* try 1 of the moved loop: the real block is already a view of this process; the rest of the 512 GB is on paper */
@@ -40644,10 +40721,7 @@ static int ios_big_hint_foreign( uint64_t addr, uint64_t size, uintptr_t owner )
     return foreign;
 }
 
-/* Build 644: the 1 GB slots of the moved area the game has committed in (ios_big_hint.h); one log line the first time each is used. */
-static uint64_t ios_big_hint_slot_seen[IOS_BIG_HINT_TLOU_SLOTS / 64];
-static unsigned ios_big_hint_slot_said;
-
+/* Build 644: the slots of the moved area the game has committed in (ios_big_hint.h); one log line the first time each is used. */
 /* 1: [addr, addr + size) starts inside a remembered range where Wine holds no view; the commit is answered here (STATUS_NO_MEMORY).
  * Build 635: also a commit of the owner inside a moved block's paper part within the map that would land in no view or in another
  * process's view. Build 644: that one ends the game (see below). */
@@ -40655,13 +40729,16 @@ static int ios_big_hint_commit( const void *addr, SIZE_T size, ULONG type, ULONG
 {
     uint64_t a = (uint64_t)(uintptr_t)addr, rb = 0, rs = 0, lim = IOS_BIG_HINT_LIMIT;
     uintptr_t owner = IOS_BIG_HINT_OWNER;
-    unsigned k;
+    unsigned k, max_slots = IOS_BIG_HINT_TLOU_SLOTS;
     int i, slot = -1, first = 0;
 
     if (!ios_big_hint_n) return 0;
     pthread_mutex_lock( &ios_big_hint_lock );
     if (ios_big_hint_reloc_base && ios_big_hint_reloc_owner == owner)
-        slot = ios_big_hint_tlou_slot( ios_big_hint_reloc_base, a, ios_big_hint_slot_shift );
+    {
+        max_slots = ios_big_hint_reloc_slots;
+        slot = ios_big_hint_area_slot( ios_big_hint_reloc_base, max_slots, a, ios_big_hint_slot_shift );
+    }
     i = ios_big_hint_find( ios_big_hints, ios_big_hint_n, a, owner, lim, IOS_BIG_HINT_REAL );
     if (i >= 0) { rb = ios_big_hints[i].base; rs = ios_big_hints[i].size; }
     else
@@ -40678,7 +40755,7 @@ static int ios_big_hint_commit( const void *addr, SIZE_T size, ULONG type, ULONG
     if (slot >= 0)
     {
         pthread_mutex_lock( &ios_big_hint_lock );
-        first = ios_big_hint_slot_first( ios_big_hint_slot_seen, slot );
+        first = ios_big_hint_slot_first_n( ios_big_hint_slot_seen, max_slots, slot );
         pthread_mutex_unlock( &ios_big_hint_lock );
     }
     if (first > 0 && __atomic_fetch_add( &ios_big_hint_slot_said, 1, __ATOMIC_RELAXED ) < 64)

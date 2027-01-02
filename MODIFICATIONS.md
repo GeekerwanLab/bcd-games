@@ -9,6 +9,36 @@ Wine, FEX-Emu, and DXMT are maintained in `GeekerwanLab/wine`, `GeekerwanLab/fex
 > Includes work from BCD by thebcd69 (`https://github.com/thebcd69/bcd-games`) and Madeira
 > by Will Faust (`https://github.com/willfaust/Madeira`).
 
+## 2027-01-02 · Uncharted: Legacy of Thieves Collection startup & GPU R32G32B32 typed views / 《神秘海域：盗贼遗产合集》启动与 GPU R32G32B32 类型化视图
+
+- In `build/ntdll-unix/ios_big_hint.h` and `build/ntdll-unix/virtual_ios.c`,
+  extend `MADEIRA_BIG_HINT_EXACT = 3` so Uncharted: Legacy of Thieves Collection
+  (Steam 1659420) can relocate its 64 GiB virtual-memory area and shrink its
+  reserved slots to 64 MiB while preserving existing behavior for other titles.
+  These Wine changes remain LGPL-2.1-or-later.
+- 在 `build/ntdll-unix/ios_big_hint.h` 与 `build/ntdll-unix/virtual_ios.c` 中，
+  扩展 `MADEIRA_BIG_HINT_EXACT = 3`，仅在《神秘海域：盗贼遗产合集》（Steam 1659420）下
+  允许重定位 64 GiB 虚拟地址区并将预留槽位缩至 64 MiB，其他游戏保持原行为。
+  Wine 相关修改保留 LGPL-2.1-or-later。
+- In `madeira-d3d12/src/pe/mad_kernels.metal` and `madeira-d3d12/src/pe/madeira_d3d12.c`,
+  add `typed-view-rgb32 = 2` with the `mad_rgb32_expand` compute kernel so
+  `R32G32B32` typed SRVs backed by `DEFAULT`/GPU heaps or `UPLOAD` ranges larger
+  than 64 KiB expand into 16-byte RGBA32 shadow buffers (`1.0f` for float, `1` for
+  uint/sint). Track invalidation across `Fill`/`WriteBufferImmediate`/`CopyBufferRegion`,
+  compute UAV writes, placed-heap overlaps, and `ExecuteCommandLists` submissions
+  for large `UPLOAD` shadows; initialize helper kernels before taking `view_lock`
+  and report the active mode number in `[typed-view]`.
+- 在 `madeira-d3d12/src/pe/mad_kernels.metal` 与 `madeira-d3d12/src/pe/madeira_d3d12.c` 中，
+  新增 `typed-view-rgb32 = 2` 与 `mad_rgb32_expand` 计算着色器，将 `DEFAULT`/GPU 堆以及
+  大于 64 KiB 的 `UPLOAD` 缓冲上的 `R32G32B32` 类型化 SRV 展开到 16 字节对齐的 RGBA32
+  影子缓冲（浮点补 `1.0f`，整型补 `1`）。覆盖 `Fill`、`WriteBufferImmediate`、
+  `CopyBufferRegion`、计算 UAV 写入、placed 堆重叠及 `ExecuteCommandLists` 提交时的
+  大 `UPLOAD` 影子失效刷新；在持有 `view_lock` 前初始化辅助着色器并在 `[typed-view]` 日志中输出实际模式值。
+- Rollback switches / 回退开关: set `env.MADEIRA_BIG_HINT_EXACT = 0` or
+  `typed-view-rgb32 = 0` in the game configuration.
+- Host checks / 主机校验: `python3 -B tests/host/check-big-hint.py` and
+  `python3 -B tests/host/check-rgb32-gpu.py`.
+
 ## 2027-01-01 · Hearts of Iron IV address lookup experiment / 《钢铁雄心 IV》地址查找实验
 
 - Only for Steam 394360 in `hoi4.exe`, remember one lower boundary per size

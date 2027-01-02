@@ -1,3 +1,4 @@
+/* Modified by GeekerwanLab for GLaDiOS on 2027-01-02. Add GPU R32G32B32 typed-buffer shadow expansion (typed-view-rgb32 = 2). */
 /* Modified by GeekerwanLab for GLaDiOS on 2026-12-28. Track retiring texture heaps and instrument replay. */
 /* Portions copyright 2026 noralstat: multi-argument ExecuteIndirect from CPU-written records (indirect-expand), from
  * thebcd69/bcd-games pull request #67 (GPL-3.0-only). See THIRD-PARTY-NOTICES.md. */
@@ -533,6 +534,7 @@ struct mad_device {
     struct { UINT32 value[4]; obj_handle_t buf; } fillpat[32]; unsigned nfillpat; SRWLOCK fillpat_lock;   /* ml1151: exact UAV clear patterns (a 16-byte period) */
     obj_handle_t k_lib, k_tind_pso, k_ring; UINT64 k_ring_pos; int k_state; SRWLOCK k_lock;   /* madeira-bcd: helper kernels (mad_kernels.metal) */
     obj_handle_t k_probe_pso; unsigned char *k_ring_cpu;   /* madeira-bcd: indirect-argument probes */
+    obj_handle_t k_rgb32_pso;   /* madeira-bcd: typed-view-rgb32 = 2 GPU expansion */
     /* madeira-bcd clear-rects: the helper library's clear functions (vertex; fragment
      * float, uint, sint, depth), pipelines by target format, depth-stencil states by flags */
     obj_handle_t clr_vs, clr_fs[4], clr_dss[4]; int clr_state; SRWLOCK clr_lock;
@@ -2260,7 +2262,8 @@ struct mad_resource {
      * resource; released with it. */
     /* ml1049: growable, never evicted. The 16-entry ring released a Metal view
      * that descriptors still named as soon as a 17th distinct view appeared. */
-    struct mad_tview { UINT fmt; UINT64 off, num; UINT8 uav, eoff; obj_handle_t tex; UINT64 id, sh_gpu; struct mad_tvs *sh; } *tview;   /* eoff: elements before the view's first (madeira-bcd typed-view-align); sh_gpu / sh: its typed-view-shadow copy, 0 = none */
+    struct mad_tview { UINT fmt; UINT64 off, num; UINT8 uav, eoff; obj_handle_t tex; UINT64 id, sh_gpu; struct mad_tvs *sh; struct mad_rgb32 *rgb32; } *tview;   /* eoff: elements before the view's first (madeira-bcd typed-view-align); sh_gpu / sh: its typed-view-shadow copy, 0 = none */
+    volatile LONG has_rgb32;
     unsigned ntview, tview_cap;
     UINT32 *tvh; unsigned tvh_cap;            /* madeira-bcd tv-hash: index + 1 of each typed view by (format, offset, count, access); view_lock */
     void *view_old[24]; unsigned nview_old;   /* outgrown arrays, freed with the resource */
@@ -8037,12 +8040,19 @@ static int mad_kernels_ready(struct mad_device *d) {
             if (err) mad_log_nserror("mad_probe_words", err);
             NSObject_release(fn);
         }
+        fn = d->k_lib ? MTLLibrary_newFunction(d->k_lib, "mad_rgb32_expand") : 0;
+        if (fn) {
+            memset(&ci, 0, sizeof ci); ci.compute_function = fn; err = 0;
+            d->k_rgb32_pso = MTLDevice_newComputePipelineState(d->mtl_device, &ci, &err);
+            if (err) mad_log_nserror("mad_rgb32_expand", err);
+            NSObject_release(fn);
+        }
         memset(&bi, 0, sizeof bi); bi.length = MAD_KRING_BYTES; bi.options = WMTResourceStorageModeShared;
         if (d->k_tind_pso) d->k_ring = MTLDevice_newBuffer(d->mtl_device, &bi);
         if (d->k_ring) { mad_resident(d, d->k_ring); d->k_ring_cpu = (unsigned char *)bi.memory.ptr; }
         d->k_state = d->k_tind_pso && d->k_ring ? 1 : -1;
-        d3d12_log("[madeira-d3d12] helper kernels: %s (library %d, indirect tessellation kernel %d, probe kernel %d, ring %d%s)\n",
-                  d->k_state > 0 ? "ready" : "NOT available", !!d->k_lib, !!d->k_tind_pso, !!d->k_probe_pso, !!d->k_ring,
+        d3d12_log("[madeira-d3d12] helper kernels: %s (library %d, indirect tessellation kernel %d, probe kernel %d, rgb32 kernel %d, ring %d%s)\n",
+                  d->k_state > 0 ? "ready" : "NOT available", !!d->k_lib, !!d->k_tind_pso, !!d->k_probe_pso, !!d->k_rgb32_pso, !!d->k_ring,
                   d->k_ring_cpu ? ", CPU-visible" : "");
 #else
         d->k_state = -1;
@@ -9441,6 +9451,11 @@ static SRWLOCK g_bc_lock = SRWLOCK_INIT;
 static SIZE_T g_bc_bytes; static LONG g_bc_n, g_bc_refused;
 static void mad_vc_report(void);
 static void mad_tvs_refresh(void);   /* madeira-bcd typed-view-shadow */
+static volatile LONG g_rgb32_dirty_count, g_rgb32_n_atomic, g_rgb32_upload_n;
+static void mad_rgb32_mark_uploads_dirty(void);
+static void mad_rgb32_flush(struct mad_exec *e);
+static void mad_rgb32_invalidate_range(struct mad_resource *dst, UINT64 doff, UINT64 len);
+static void mad_rgb32_invalidate_uav(struct mad_exec *e);
 
 static void mad_skin_load(void) {
     static volatile LONG once;
@@ -11144,6 +11159,7 @@ static void exec_draw(struct mad_exec *e, const struct mad_cmd *c) {
         exec_end(e);
         e->f6_sync_needed = 1; e->fence_needed = 1;
     }
+    if (__atomic_load_n(&g_rgb32_dirty_count, __ATOMIC_ACQUIRE) > 0) mad_rgb32_flush(e);
     if (!exec_begin_render(e)) { MAD_SKIP(e); return; }
     if (g_skip_ps_state && mad_skip_ps_match(e->pso)) { MAD_SKIP(e); return; }   /* madeira-bcd: diagnostic, off unless skip-ps is set */
     g_dump_tables = 0;
@@ -12181,6 +12197,7 @@ static void exec_copy(struct mad_exec *e, const struct mad_cmd *c) {
         struct wmtcmd_blit_fillbuffer k;
         obj_handle_t pat = c->u.fill.pattern, own = 0;
         if (!c->u.fill.res->buffer) { MAD_SKIP(e); return; }
+        if (__atomic_load_n(&g_rgb32_n_atomic, __ATOMIC_ACQUIRE) > 0) mad_rgb32_invalidate_range(c->u.fill.res, c->u.fill.off, c->u.fill.len);
         if (!pat && c->u.fill.oneoff) pat = own = exec_oneoff_pattern(e, c->u.fill.per, c->u.fill.len);   /* madeira-bcd */
         if (pat) {   /* ml1151: a value whose bytes differ, copied from its pattern buffer */
             struct wmtcmd_blit_copy_from_buffer_to_buffer cp; UINT64 o;
@@ -12218,6 +12235,7 @@ static void exec_copy(struct mad_exec *e, const struct mad_cmd *c) {
         k.dst = c->u.wbi.res->buffer; k.dst_offset = c->u.wbi.off + c->u.wbi.res->buf_off;
         k.copy_length = 4;
         MTLBlitCommandEncoder_encodeCommands(e->benc, (const struct wmtcmd_base *)&k);
+        if (__atomic_load_n(&g_rgb32_n_atomic, __ATOMIC_ACQUIRE) > 0) mad_rgb32_invalidate_range(c->u.wbi.res, c->u.wbi.off, 4);
         return;
     }
     case MC_COPY_BB: {
@@ -12231,6 +12249,7 @@ static void exec_copy(struct mad_exec *e, const struct mad_cmd *c) {
         k.dst = c->u.bb.dst->buffer; k.dst_offset = c->u.bb.doff + c->u.bb.dst->buf_off;
         k.copy_length = c->u.bb.len;
         MTLBlitCommandEncoder_encodeCommands(e->benc, (const struct wmtcmd_base *)&k);
+        if (__atomic_load_n(&g_rgb32_n_atomic, __ATOMIC_ACQUIRE) > 0) mad_rgb32_invalidate_range(c->u.bb.dst, c->u.bb.doff, c->u.bb.len);
         if (__atomic_load_n(&g_rbt_state, __ATOMIC_ACQUIRE) > 0)   /* madeira-bcd trace-buffer-size: look again when this buffer has run */
             mad_rbt_probe(e->cb, c->u.bb.dst, c->u.bb.doff, c->u.bb.src, c->u.bb.soff, c->u.bb.len);
         return;
@@ -12868,6 +12887,7 @@ static void exec_dispatch(struct mad_exec *e, const struct mad_cmd *c) {
         if (mad_fault_skip_pso(e->cpso)) { MAD_SKIP(e); return; }
         if (e->cenc && e->cenc_pso != e->cpso) exec_end(e);
     }
+    if (__atomic_load_n(&g_rgb32_dirty_count, __ATOMIC_ACQUIRE) > 0) mad_rgb32_flush(e);
     if (!e->cenc) {
         if (e->renc) InterlockedIncrement(&g_pass_end_dispatch);
         exec_end(e);
@@ -13020,6 +13040,7 @@ static void exec_dispatch(struct mad_exec *e, const struct mad_cmd *c) {
         ReleaseSRWLockShared(&dev->list_lock);
     }
     mad_use_commit(e);
+    if (__atomic_load_n(&g_rgb32_n_atomic, __ATOMIC_ACQUIRE) > 0) mad_rgb32_invalidate_uav(e);
     e->draws++;
     if (__atomic_load_n(&dev->xess_on,__ATOMIC_ACQUIRE) && c->kind == MC_DISPATCH)
         ideck_xess_dispatched(e,c);
@@ -14805,6 +14826,7 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
     InterlockedIncrement(&g_perf_ecl);   /* ml1109 */
     mad_xp_role('E'); InterlockedIncrement64(&g_xp.ecl_calls);   /* ml1128 */
     mad_tvs_refresh();   /* madeira-bcd typed-view-shadow: the game wrote this submission's UPLOAD data by now */
+    mad_rgb32_mark_uploads_dirty();   /* madeira-bcd typed-view-rgb32 = 2: refresh GPU copies of >64 KB UPLOAD views */
     if (g_vt_on < 0) mad_vt_load();   /* madeira-bcd vis-trace / readback-far */
     if (g_sd_state > 0 && g_qtrace) mad_qtrace("ExecuteCommandLists", q, NULL, 0, count);   /* madeira-bcd */
     if (q && q->sub_thread) {   /* ml1120: validate here, replay on the worker */
@@ -17735,10 +17757,14 @@ static int mad_tvs_on(void) {
  * before (counted). */
 static int mad_tv_rgb32_on(void) {
     if (g_tv_rgb32 < 0) {
-        g_tv_rgb32 = mad_cfg_int_pe("typed-view-rgb32", 0) ? 1 : 0;   /* fix: typed SRVs of UPLOAD memory in an R32G32B32 format (no Metal texture-buffer format) read a copy with 16-byte elements through an RGBA32 texture buffer */
-        if (g_tv_rgb32)
+        long long v = mad_cfg_int_pe("typed-view-rgb32", 0);   /* 1: UPLOAD SRVs; 2: DEFAULT/GPU and >64 KB UPLOAD SRVs via compute */
+        g_tv_rgb32 = v >= 2 ? 2 : v > 0 ? 1 : 0;
+        if (g_tv_rgb32 == 1)
             d3d12_log("[typed-view] madeira-bcd typed-view-rgb32 = 1: R32G32B32 typed SRVs of UPLOAD memory read a copy with 16-byte "
                       "elements through an RGBA32 texture buffer\n");
+        else if (g_tv_rgb32 >= 2)
+            d3d12_log("[typed-view] madeira-bcd typed-view-rgb32 = 2: R32G32B32 typed SRVs of UPLOAD and DEFAULT/GPU memory expand to "
+                      "16-byte elements through RGBA32 texture buffers\n");
     }
     return g_tv_rgb32;
 }
@@ -17967,6 +17993,315 @@ static void mad_tvs_forget(struct mad_resource *r) {
     }
     ReleaseSRWLockExclusive(&g_tvs_lock);
 }
+/* ---- GPU R32G32B32 typed-buffer shadow pool (typed-view-rgb32 = 2) ---- */
+#define MAD_RGB32_CHUNK     (16u << 20)
+#define MAD_RGB32_MAX_BYTES (64u << 20)
+#define MAD_RGB32_MAX_VIEW  (16u << 20)
+#define MAD_RGB32_MAX_N     65536u
+#define MAD_RGB32_IDLE      600
+struct mad_rgb32_job { UINT64 src_word_off, dst_word_off; UINT32 count, fill_w; };
+_Static_assert(sizeof(struct mad_rgb32_job) == 24, "mad_rgb32_job size");
+struct mad_rgb32 {
+    struct mad_resource *r;
+    obj_handle_t src_buf, dst_buf;
+    UINT64 src_boff, byte_off, src_len, dst_boff, dst_gpu;
+    UINT32 num, cap, fill_w;
+    unsigned k; /* 1-based index into r->tview */
+    LONG64 seen;
+    int dirty;
+    int is_upload;
+};
+struct mad_rgb32_snap {
+    struct mad_rgb32 *rec;
+    obj_handle_t src_buf, dst_buf;
+    struct mad_rgb32_job job;
+};
+static SRWLOCK g_rgb32_lock = SRWLOCK_INIT;
+static struct mad_rgb32 **g_rgb32;
+static unsigned g_rgb32_n, g_rgb32_cap, g_rgb32_hand;
+static obj_handle_t g_rgb32_buf;
+static UINT64 g_rgb32_gpu, g_rgb32_used;
+static LONG64 g_rgb32_bytes;
+static volatile LONG g_rgb32_views, g_rgb32_failed, g_rgb32_inv_copy, g_rgb32_inv_uav;
+static volatile LONG64 g_rgb32_flushes, g_rgb32_jobs_total, g_rgb32_elems_total;
+static struct mad_rgb32 *mad_rgb32_victim(struct mad_device *d, UINT32 need) {
+    LONG64 now = g_presents_now;
+    unsigned m;
+    for (m = 0; m < 2048 && m < g_rgb32_n; m++) {
+        struct mad_rgb32 *t;
+        if (g_rgb32_hand >= g_rgb32_n) g_rgb32_hand = 0;
+        t = g_rgb32[g_rgb32_hand++];
+        if (t->cap < need) continue;
+        if (!t->r) return t;
+        if (t->k && t->r->owner == d && now - t->seen > MAD_RGB32_IDLE) return t;
+    }
+    return NULL;
+}
+static void mad_heap_set_rgb32(struct mad_memheap *h);
+static int mad_heap_has_rgb32(struct mad_memheap *h);
+static obj_handle_t mad_rgb32_view(struct mad_device *d, struct mad_resource *r, struct WMTTextureInfo *ti,
+                                   UINT64 byte_off, UINT64 num, DXGI_FORMAT fmt, UINT64 *sh_gpu, struct mad_rgb32 **out) {
+    UINT64 len = num * 12, actual_num, dlen, al, src_boff;
+    uint32_t w0 = ti->width;
+    obj_handle_t tex = 0;
+    struct mad_rgb32 *t = NULL;
+    LONG64 now = g_presents_now;
+    if (!r->buffer || byte_off >= r->size) return 0;
+    src_boff = r->buf_off + byte_off;
+    if (src_boff & 3) return 0;
+    if (len > r->size - byte_off) len = r->size - byte_off;
+    len -= len % 12;
+    actual_num = len / 12;
+    dlen = actual_num * 16;
+    if (!actual_num || dlen > MAD_RGB32_MAX_VIEW) { InterlockedIncrement(&g_rgb32_failed); return 0; }
+    al = (dlen + 63) & ~(UINT64)63;
+    AcquireSRWLockExclusive(&g_rgb32_lock);
+    ti->width = (uint32_t)actual_num;
+    ti->options = WMTResourceStorageModePrivate;
+    ti->usage = WMTTextureUsageShaderRead;
+    if (g_rgb32_n >= MAD_RGB32_MAX_N || g_rgb32_bytes + (LONG64)al > (LONG64)MAD_RGB32_MAX_BYTES) {
+        if (!(t = mad_rgb32_victim(d, (UINT32)al))) goto full;
+        tex = MTLBuffer_newTexture(t->dst_buf, ti, t->dst_boff, dlen);
+        if (!tex || !ti->gpu_resource_id) goto refused;
+        if (t->r && t->k) {
+            struct mad_tview *v = &t->r->tview[t->k - 1];
+            if (v->rgb32 == t) { v->fmt = 0; v->rgb32 = NULL; }
+        }
+    } else {
+        if (!g_rgb32_buf || g_rgb32_used + al > MAD_RGB32_CHUNK) {
+            struct WMTBufferInfo bi;
+            obj_handle_t nb;
+            memset(&bi, 0, sizeof bi);
+            bi.length = MAD_RGB32_CHUNK; bi.options = WMTResourceStorageModePrivate;
+            nb = MTLDevice_newBuffer(d->mtl_device, &bi);
+            if (!nb) goto full;
+            mad_resident(d, nb);
+            g_rgb32_buf = nb; g_rgb32_gpu = bi.gpu_address; g_rgb32_used = 0;
+        }
+        if (!mad_grow((void **)&g_rgb32, &g_rgb32_cap, g_rgb32_n + 1, sizeof *g_rgb32) || !(t = calloc(1, sizeof *t))) goto full;
+        tex = MTLBuffer_newTexture(g_rgb32_buf, ti, g_rgb32_used, dlen);
+        if (!tex || !ti->gpu_resource_id) { free(t); goto refused; }
+        t->dst_buf = g_rgb32_buf; t->dst_boff = g_rgb32_used; t->dst_gpu = g_rgb32_gpu + g_rgb32_used; t->cap = (UINT32)al;
+        g_rgb32[g_rgb32_n++] = t;
+        __atomic_store_n(&g_rgb32_n_atomic, (LONG)g_rgb32_n, __ATOMIC_RELEASE);
+        g_rgb32_used += al; g_rgb32_bytes += (LONG64)al;
+    }
+    if (t->is_upload) { t->is_upload = 0; InterlockedDecrement(&g_rgb32_upload_n); }
+    t->r = r; t->src_buf = r->buffer; t->src_boff = src_boff; t->byte_off = byte_off; t->src_len = len;
+    t->num = (UINT32)actual_num; t->fill_w = (fmt == DXGI_FORMAT_R32G32B32_FLOAT) ? 0x3f800000u : 1u;
+    t->k = 0; t->seen = now;
+    t->is_upload = (r->cpu && r->heap == D3D12_HEAP_TYPE_UPLOAD) ? 1 : 0;
+    if (t->is_upload) InterlockedIncrement(&g_rgb32_upload_n);
+    if (!t->dirty) { t->dirty = 1; InterlockedIncrement(&g_rgb32_dirty_count); }
+    *sh_gpu = t->dst_gpu;
+    *out = t;
+    ReleaseSRWLockExclusive(&g_rgb32_lock);
+    InterlockedExchange(&r->has_rgb32, 1);
+    if (r->placed_heap) mad_heap_set_rgb32(r->placed_heap);
+    InterlockedIncrement(&g_rgb32_views);
+    return tex;
+refused:
+    if (tex) NSObject_release(tex);
+    ti->gpu_resource_id = 0; ti->width = w0;
+    ReleaseSRWLockExclusive(&g_rgb32_lock);
+    InterlockedIncrement(&g_rgb32_failed);
+    return 0;
+full:
+    ti->width = w0;
+    ReleaseSRWLockExclusive(&g_rgb32_lock);
+    if (InterlockedIncrement(&g_rgb32_failed) <= 8)
+        d3d12_log("[rgb32-gpu] no room for GPU R32G32B32 shadow (%u views, %lld KB)\n",
+                  g_rgb32_n, (long long)(g_rgb32_bytes >> 10));
+    return 0;
+}
+static void mad_rgb32_mark_uploads_dirty(void) {
+    unsigned i;
+    if (__atomic_load_n(&g_rgb32_upload_n, __ATOMIC_ACQUIRE) <= 0) return;
+    AcquireSRWLockExclusive(&g_rgb32_lock);
+    for (i = 0; i < g_rgb32_n; i++) {
+        struct mad_rgb32 *t = g_rgb32[i];
+        if (t->r && t->is_upload && !t->dirty) {
+            t->dirty = 1;
+            InterlockedIncrement(&g_rgb32_dirty_count);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_rgb32_lock);
+}
+static void mad_rgb32_forget(struct mad_resource *r) {
+    unsigned i;
+    if (!r || !r->has_rgb32) return;
+    AcquireSRWLockExclusive(&g_rgb32_lock);
+    for (i = 0; i < g_rgb32_n; i++) {
+        struct mad_rgb32 *t = g_rgb32[i];
+        if (t->r == r) {
+            t->r = NULL; t->src_buf = 0; t->k = 0;
+            if (t->is_upload) { t->is_upload = 0; InterlockedDecrement(&g_rgb32_upload_n); }
+            if (t->dirty) { t->dirty = 0; InterlockedDecrement(&g_rgb32_dirty_count); }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_rgb32_lock);
+}
+static void mad_rgb32_invalidate_range_ex(struct mad_resource *dst, UINT64 doff, UINT64 len, int is_uav) {
+    unsigned i; int hit = 0;
+    if (!dst || (!dst->has_rgb32 && (!dst->placed_heap || !mad_heap_has_rgb32(dst->placed_heap)))) return;
+    if (!__atomic_load_n(&g_rgb32_n_atomic, __ATOMIC_ACQUIRE)) return;
+    AcquireSRWLockExclusive(&g_rgb32_lock);
+    for (i = 0; i < g_rgb32_n; i++) {
+        struct mad_rgb32 *t = g_rgb32[i];
+        UINT64 a0, a1, b0, b1;
+        if (!t->r) continue;
+        if (t->r == dst) {
+            a0 = doff; a1 = (!len || len > ~0ull - a0) ? ~0ull : a0 + len;
+            b0 = t->byte_off; b1 = b0 + t->src_len;
+        } else if (dst->placed_heap && t->r->placed_heap == dst->placed_heap) {
+            a0 = dst->placed_off + doff; a1 = (!len || len > ~0ull - a0) ? ~0ull : a0 + len;
+            b0 = t->r->placed_off + t->byte_off; b1 = b0 + t->src_len;
+        } else continue;
+        if (a0 < b1 && b0 < a1) {
+            hit = 1;
+            if (!t->dirty) { t->dirty = 1; InterlockedIncrement(&g_rgb32_dirty_count); }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_rgb32_lock);
+    if (hit) InterlockedIncrement(is_uav ? &g_rgb32_inv_uav : &g_rgb32_inv_copy);
+}
+static void mad_rgb32_invalidate_range(struct mad_resource *dst, UINT64 doff, UINT64 len) {
+    mad_rgb32_invalidate_range_ex(dst, doff, len, 0);
+}
+static void mad_rgb32_invalidate_uav(struct mad_exec *e) {
+    const struct mad_rootsig *rs = e->crs;
+    struct mad_device *d = e->q->device;
+    unsigned i, ri, k;
+    if (!rs || !__atomic_load_n(&g_rgb32_n_atomic, __ATOMIC_ACQUIRE)) return;
+    for (i = 0; i < rs->nparams && i < MAD_ROOT_PARAM_MAX; i++) {
+        const struct madeira_ir_root_param *p = &rs->params[i];
+        UINT64 va = e->croot[i];
+        if (p->type == MADEIRA_IR_PARAM_UAV && va) {
+            UINT64 boff = 0; struct mad_resource *br = mad_resolve_address(d, va, &boff);
+            if (br && (br->has_rgb32 || (br->placed_heap && mad_heap_has_rgb32(br->placed_heap))))
+                mad_rgb32_invalidate_range_ex(br, boff, br->size > boff ? br->size - boff : 0, 1);
+        } else if (p->type == MADEIRA_IR_PARAM_TABLE && e->srv && e->srv->cpu && va >= e->srv->gpu_address &&
+                   va < e->srv->gpu_address + (UINT64)e->srv->count * sizeof(struct mad_descriptor)) {
+            unsigned base = (unsigned)((va - e->srv->gpu_address) / sizeof(struct mad_descriptor)), run = 0;
+            for (ri = 0; ri < p->num_ranges; ri++) {
+                const struct madeira_ir_root_range *rg; unsigned nd, off;
+                if (p->first_range + ri >= rs->nranges) break;
+                rg = &rs->ranges[p->first_range + ri];
+                nd = rg->num_descriptors;
+                off = rg->table_offset != 0xffffffffu ? rg->table_offset : run;
+                if (nd == 0xffffffffu || nd > 64) nd = 64;
+                run = off + nd;
+                if (rg->range_type != MADEIRA_IR_RANGE_UAV) continue;
+                for (k = 0; k < nd && base + off + k < e->srv->count; k++) {
+                    const struct mad_descriptor *de = &e->srv->cpu[base + off + k];
+                    UINT64 boff = 0; struct mad_resource *br;
+                    if (de->texture_view_id && !(de->metadata >> 63)) continue;
+                    if (!de->gpu_va) continue;
+                    br = mad_resolve_address(d, de->gpu_va, &boff);
+                    if (br && (br->has_rgb32 || (br->placed_heap && mad_heap_has_rgb32(br->placed_heap))))
+                        mad_rgb32_invalidate_range_ex(br, boff, br->size > boff ? br->size - boff : 0, 1);
+                }
+            }
+        }
+    }
+}
+static int mad_rgb32_snap_cmp(const void *pa, const void *pb) {
+    const struct mad_rgb32_snap *a = (const struct mad_rgb32_snap *)pa;
+    const struct mad_rgb32_snap *b = (const struct mad_rgb32_snap *)pb;
+    if (a->src_buf != b->src_buf) return a->src_buf < b->src_buf ? -1 : 1;
+    if (a->dst_buf != b->dst_buf) return a->dst_buf < b->dst_buf ? -1 : 1;
+    return 0;
+}
+static void mad_rgb32_flush(struct mad_exec *e) {
+    struct mad_device *d = e->q->device;
+    struct mad_rgb32_snap stack_snaps[128];
+    struct mad_rgb32_snap *snaps = stack_snaps;
+    unsigned i, n = 0, cap = 128, pos = 0;
+    obj_handle_t cenc;
+    LONG64 fl, elems = 0;
+    if (__atomic_load_n(&g_rgb32_dirty_count, __ATOMIC_ACQUIRE) <= 0) return;
+    if (!e->cb || e->cb == MAD_MTL4_VCB_HANDLE) return;
+    if (!mad_kernels_ready(d) || !d->k_rgb32_pso) return;
+    AcquireSRWLockExclusive(&g_rgb32_lock);
+    for (i = 0; i < g_rgb32_n; i++) {
+        struct mad_rgb32 *t = g_rgb32[i];
+        if (!t->dirty) continue;
+        t->dirty = 0;
+        InterlockedDecrement(&g_rgb32_dirty_count);
+        if (!t->r || !t->src_buf || !t->dst_buf || !t->num) continue;
+        if (n >= cap) {
+            unsigned ncap = cap * 2;
+            struct mad_rgb32_snap *ns = snaps == stack_snaps ? malloc(ncap * sizeof *ns) : realloc(snaps, ncap * sizeof *ns);
+            if (!ns) { t->dirty = 1; InterlockedIncrement(&g_rgb32_dirty_count); break; }
+            if (snaps == stack_snaps) memcpy(ns, stack_snaps, n * sizeof *ns);
+            snaps = ns; cap = ncap;
+        }
+        snaps[n].rec = t;
+        snaps[n].src_buf = t->src_buf;
+        snaps[n].dst_buf = t->dst_buf;
+        snaps[n].job.src_word_off = t->src_boff / 4;
+        snaps[n].job.dst_word_off = t->dst_boff / 4;
+        snaps[n].job.count = t->num;
+        snaps[n].job.fill_w = t->fill_w;
+        elems += (LONG64)t->num;
+        n++;
+    }
+    ReleaseSRWLockExclusive(&g_rgb32_lock);
+    if (!n) { if (snaps != stack_snaps) free(snaps); return; }
+    if (n > 1) qsort(snaps, n, sizeof *snaps, mad_rgb32_snap_cmp);
+    exec_end(e);
+    cenc = MTLCommandBuffer_computeCommandEncoder(e->cb, false);
+    if (!cenc) {
+        AcquireSRWLockExclusive(&g_rgb32_lock);
+        for (i = 0; i < n; i++) {
+            struct mad_rgb32 *t = snaps[i].rec;
+            if (t->r && t->src_buf == snaps[i].src_buf && !t->dirty) { t->dirty = 1; InterlockedIncrement(&g_rgb32_dirty_count); }
+        }
+        ReleaseSRWLockExclusive(&g_rgb32_lock);
+        if (snaps != stack_snaps) free(snaps);
+        return;
+    }
+    g_enc_seq++;
+    e->f6_natt = 0;
+    e->f6_sync_needed = 1;
+    exec_fence_compute(e, cenc, 0);
+    while (pos < n) {
+        obj_handle_t sbuf = snaps[pos].src_buf, dbuf = snaps[pos].dst_buf, jbuf = 0;
+        UINT64 joff = 0, jgpu = 0; void *jcpu = NULL;
+        struct mad_rgb32_job *jdst;
+        unsigned cn = 0;
+        while (pos + cn < n && cn < 1024 && snaps[pos + cn].src_buf == sbuf && snaps[pos + cn].dst_buf == dbuf) cn++;
+        if (exec_ring_alloc_bytes(e, (size_t)cn * sizeof(struct mad_rgb32_job), MAD_ARG_ALIGN_TABLE, 0, &jbuf, &joff, &jcpu, &jgpu) && jbuf && jcpu) {
+            struct wmtcmd_compute_setpso sp;
+            struct wmtcmd_compute_setbuffer sb[3];
+            struct wmtcmd_compute_dispatch dsp;
+            jdst = (struct mad_rgb32_job *)jcpu;
+            for (i = 0; i < cn; i++) jdst[i] = snaps[pos + i].job;
+            memset(&sp, 0, sizeof sp); memset(sb, 0, sizeof sb); memset(&dsp, 0, sizeof dsp);
+            sp.type = WMTComputeCommandSetPSO; sp.pso = d->k_rgb32_pso;
+            sp.threadgroup_size.width = 64; sp.threadgroup_size.height = 1; sp.threadgroup_size.depth = 1;
+            sb[0].type = WMTComputeCommandSetBuffer; sb[0].buffer = sbuf; sb[0].offset = 0; sb[0].index = 0;
+            sb[1].type = WMTComputeCommandSetBuffer; sb[1].buffer = dbuf; sb[1].offset = 0; sb[1].index = 1;
+            sb[2].type = WMTComputeCommandSetBuffer; sb[2].buffer = jbuf; sb[2].offset = joff; sb[2].index = 2;
+            dsp.type = WMTComputeCommandDispatch; dsp.size.width = cn; dsp.size.height = 1; dsp.size.depth = 1;
+            sp.next.ptr = &sb[0]; sb[0].next.ptr = &sb[1]; sb[1].next.ptr = &sb[2]; sb[2].next.ptr = &dsp;
+            MTLComputeCommandEncoder_encodeCommands(cenc, (const struct wmtcmd_base *)&sp);
+        }
+        pos += cn;
+    }
+    exec_fence_compute(e, cenc, 1);
+    MTLCommandEncoder_endEncoding(cenc);
+    e->f6_sync_needed = 1; e->fence_needed = 1;
+    if (snaps != stack_snaps) free(snaps);
+    fl = InterlockedIncrement64(&g_rgb32_flushes);
+    InterlockedExchangeAdd64(&g_rgb32_jobs_total, (LONG64)n);
+    InterlockedExchangeAdd64(&g_rgb32_elems_total, elems);
+    if (fl == 1 || fl == 10 || (fl % 500) == 0)
+        d3d12_log("[rgb32-gpu] views=%ld kb=%lld flushes=%lld jobs=%lld elems=%lld inv_copy=%ld inv_uav=%ld failed=%ld\n",
+                  (long)g_rgb32_views, (long long)(g_rgb32_bytes >> 10), (long long)fl,
+                  (long long)g_rgb32_jobs_total, (long long)g_rgb32_elems_total,
+                  (long)g_rgb32_inv_copy, (long)g_rgb32_inv_uav, (long)g_rgb32_failed);
+}
 /* The periodic line (ml1126's report), when any view has an element offset. */
 static void mad_tvs_report(void) {
     static LONG64 cmp_last, bytes_last, ticks_last, calls_last;
@@ -17986,7 +18321,7 @@ static void mad_tvs_report(void) {
               (long)g_tv_eoff_views, (long)g_tvs_views, g_tvs_on > 0, g_tvs_n, (long long)(g_tvs_bytes >> 10), (long)g_tvs_recycled,
               (long)g_tvs_full, (long)g_tvs_other, (long long)c, (long long)(b >> 10), (long long)calls,
               fq.QuadPart ? tk * 1000.0 / (double)fq.QuadPart : 0.0, (long)g_tvs_copies, (long long)g_tvs_late,
-              g_tv_rgb32 > 0, (long)g_tv_rgb32_views, (long)g_tv_rgb32_other);
+              g_tv_rgb32 > 0 ? g_tv_rgb32 : 0, (long)g_tv_rgb32_views, (long)g_tv_rgb32_other);
 }
 /* madeira-bcd tv-hash. A typed-buffer view is looked up by (format, offset,
  * count, access) among its resource's views, which are never released (ml1049).
@@ -18093,11 +18428,15 @@ static int mad_typed_buffer_view(struct mad_device *d, struct mad_resource *r, D
     struct WMTTextureInfo ti;
     obj_handle_t tex;
     static unsigned said_fail, said_ok;
-    int x3;
+    int x3, x3_gpu = 0;
+    struct mad_rgb32 *rgb = NULL;
     if (!r->buffer) { if (why) *why = 1; return 0; }
     x3 = mad_tv_rgb32_format(fmt, &pf);   /* madeira-bcd typed-view-rgb32: R32G32B32 has no Metal format; an RGBA32 copy */
     if (x3) {
-        if (uav || !r->cpu || r->heap != D3D12_HEAP_TYPE_UPLOAD) { InterlockedIncrement(&g_tv_rgb32_other); if (why) *why = 2; return 0; }
+        if (uav) { InterlockedIncrement(&g_tv_rgb32_other); if (why) *why = 2; return 0; }
+        x3_gpu = (!r->cpu || r->heap != D3D12_HEAP_TYPE_UPLOAD);
+        if (x3 >= 2) (void)mad_kernels_ready(d);
+        if (x3_gpu && (x3 < 2 || !d->k_rgb32_pso)) { InterlockedIncrement(&g_tv_rgb32_other); if (why) *why = 2; return 0; }
         bytes = 12; block = 1;
     } else {
         if (!mad_map_texture_format(fmt, 0, &pf, &is_depth)) { if (why) *why = 2; return 0; }
@@ -18155,9 +18494,12 @@ static int mad_typed_buffer_view(struct mad_device *d, struct mad_resource *r, D
         ti.options = (r->cpu || r->own_mem) ? WMTResourceStorageModeShared : WMTResourceStorageModePrivate;   /* fix: default-buffer-swap: a DEFAULT buffer on our storage is Shared to Metal */
         if (uav && (pf == WMTPixelFormatR32Uint || pf == WMTPixelFormatR32Sint) && mad_typed_uav_atomic())   /* madeira-bcd, opt-in */
             ti.usage = (enum WMTTextureUsage)(ti.usage | WMTTextureUsageShaderAtomic);
-        sh_gpu = 0; sh = NULL; tex = 0;
+        sh_gpu = 0; sh = NULL; rgb = NULL; tex = 0;
         if (x3) {   /* madeira-bcd typed-view-rgb32: always the 16-byte-element copy, never the buffer itself */
-            tex = mad_tvs_view_x(d, r, &ti, byte_off, num, 12, 16, &sh_gpu, &sh);
+            if (!x3_gpu && (x3 < 2 || num <= MAD_TVS_MAX_VIEW / 16))
+                tex = mad_tvs_view_x(d, r, &ti, byte_off, num, 12, 16, &sh_gpu, &sh);
+            if (!tex && x3 >= 2 && d->k_rgb32_pso)
+                tex = mad_rgb32_view(d, r, &ti, byte_off, num, fmt, &sh_gpu, &rgb);
             if (!tex) { InterlockedIncrement(&g_tv_rgb32_other); LeaveCriticalSection(&d->view_lock); if (why) *why = 2; return 0; }
             InterlockedIncrement(&g_tv_rgb32_views);
         } else if (elem_off && mad_tvs_on()) {   /* madeira-bcd typed-view-shadow: an aligned copy instead of an element offset */
@@ -18195,6 +18537,13 @@ static int mad_typed_buffer_view(struct mad_device *d, struct mad_resource *r, D
         }
         if (!mad_view_grow(r, (void **)&r->tview, &r->tview_cap, r->ntview + 1, sizeof *r->tview)) {
             if (sh) mad_tvs_drop(sh);   /* madeira-bcd typed-view-shadow: no view will name it */
+            if (rgb) {
+                AcquireSRWLockExclusive(&g_rgb32_lock);
+                rgb->r = NULL; rgb->src_buf = 0; rgb->k = 0;
+                if (rgb->is_upload) { rgb->is_upload = 0; InterlockedDecrement(&g_rgb32_upload_n); }
+                if (rgb->dirty) { rgb->dirty = 0; InterlockedDecrement(&g_rgb32_dirty_count); }
+                ReleaseSRWLockExclusive(&g_rgb32_lock);
+            }
             NSObject_release(tex); LeaveCriticalSection(&d->view_lock); if (why) *why = 8; return 0;
         }
         /* ml1126: NOT added to the residency set. A texture-buffer view aliases
@@ -18209,11 +18558,12 @@ static int mad_typed_buffer_view(struct mad_device *d, struct mad_resource *r, D
         InterlockedIncrement(&g_tview_live); InterlockedIncrement(&g_tview_made);
         k = r->ntview;
         r->tview[k].fmt = (UINT)fmt; r->tview[k].off = byte_off; r->tview[k].num = num; r->tview[k].uav = (UINT8)uav;
-        r->tview[k].eoff = (UINT8)elem_off; r->tview[k].sh_gpu = sh_gpu; r->tview[k].sh = sh;
+        r->tview[k].eoff = (UINT8)elem_off; r->tview[k].sh_gpu = sh_gpu; r->tview[k].sh = sh; r->tview[k].rgb32 = rgb;
         r->tview[k].tex = tex; r->tview[k].id = ti.gpu_resource_id;
         r->ntview = k + 1;   /* published last: a reader never sees a half-written entry */
         mad_tvh_add(r, k);   /* madeira-bcd tv-hash */
         if (sh) sh->k = k + 1;   /* madeira-bcd typed-view-shadow: the view that names the copy (view_lock held, as when it is given away) */
+        if (rgb) rgb->k = k + 1;
         if (elem_off) {   /* madeira-bcd: what typed-view-align leaves to the converter (view-census reports it) */
             InterlockedIncrement(&g_tv_eoff_views);
             if ((UINT)pf < sizeof g_tv_eoff_pf / sizeof g_tv_eoff_pf[0]) InterlockedIncrement(&g_tv_eoff_pf[pf]);
@@ -18237,6 +18587,7 @@ static int mad_typed_buffer_view(struct mad_device *d, struct mad_resource *r, D
 have:   /* madeira-bcd typed-view-unlocked: also reached when another thread made the view while the lock was released */
     elem_off = r->tview[k].eoff;   /* as the view was made (madeira-bcd typed-view-align may have moved its start) */
     if (r->tview[k].sh) mad_tvs_touch(r->tview[k].sh);   /* madeira-bcd typed-view-shadow: in use, refresh it at the next calls */
+    if (r->tview[k].rgb32) r->tview[k].rgb32->seen = g_presents_now;
     e->gpu_va = r->tview[k].sh_gpu ? r->tview[k].sh_gpu : r->gpu_address + r->tview[k].off;   /* madeira-bcd typed-view-shadow: the copy */
     e->texture_view_id = r->tview[k].id;
     e->metadata = ((num * (x3 ? 16 : bytes)) & 0xffffffffull) | ((elem_off & 0x7fffffffull) << 32) | (1ull << 63);   /* x3: the copy's bytes */
@@ -19779,6 +20130,7 @@ static ULONG STDMETHODCALLTYPE res_Release(ID3D12Resource *This) {
             for (k = 0; k < r->nxview; k++) mad_uavtex_forget(r, r->xview[k].id);
         }
         if (r->cpu) mad_tvs_forget(r);   /* madeira-bcd typed-view-shadow: before its memory goes */
+        mad_rgb32_forget(r);
         /* build 666 (issue #36): the views, the texture and its resolve stand-in go to mad_release_after_gpu */
         { unsigned k; for (k = 0; k < r->ntview; k++) if (r->tview[k].tex) { mad_release_after_gpu(r->owner, r->tview[k].tex); InterlockedDecrement(&g_tview_live); } }   /* ml905; ml1126: never set members */
         { unsigned k; for (k = 0; k < r->nxview; k++) if (r->xview[k].tex) { mad_unresident(r->owner, r->xview[k].tex); mad_release_after_gpu(r->owner, r->xview[k].tex); InterlockedDecrement(&g_xview_live); } }   /* ml913 */
@@ -20014,7 +20366,10 @@ struct mad_memheap {
     obj_handle_t mtl;   /* ml1145: the Metal placement heap, or 0 */
     UINT64 mpad, msize;   /* madeira-bcd d3d12-heap-va-align: where the application's offset 0 sits in the Metal heap, and its size */
     SRWLOCK pl_lock; struct mad_resource **pl; unsigned npl, pl_cap; unsigned serial;   /* madeira-bcd: what is placed in it */
+    volatile LONG has_rgb32;
 };
+static void mad_heap_set_rgb32(struct mad_memheap *h) { if (h) InterlockedExchange(&h->has_rgb32, 1); }
+static int mad_heap_has_rgb32(struct mad_memheap *h) { return h && __atomic_load_n(&h->has_rgb32, __ATOMIC_ACQUIRE) != 0; }
 static LONG g_res_serial, g_heap_serial;
 /* madeira-bcd: placed-resource registry per heap, for the alias report. */
 static void mad_pl_add(struct mad_memheap *h, struct mad_resource *r) {

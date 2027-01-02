@@ -1,3 +1,4 @@
+// Modified by GeekerwanLab for GLaDiOS on 2027-01-02. Add mad_rgb32_expand compute kernel for typed-view-rgb32 = 2.
 // madeira-bcd: helper kernels for madeira_d3d12.dll, compiled to a metallib in
 // CI (tools/build-madeira-d3d12-dll.sh) and embedded in the DLL.
 #include <metal_stdlib>
@@ -39,6 +40,30 @@ kernel void mad_probe_words(device const uint *src [[buffer(0)]],
 {
     if (i < n)
         dst[i] = src[i];
+}
+
+struct mad_rgb32_job {
+    ulong src_word_off;
+    ulong dst_word_off;
+    uint  count;
+    uint  fill_w;
+};
+
+kernel void mad_rgb32_expand(device const uint *src [[buffer(0)]],
+                             device uint *dst [[buffer(1)]],
+                             device const mad_rgb32_job *jobs [[buffer(2)]],
+                             uint gid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]])
+{
+    mad_rgb32_job j = jobs[gid];
+    for (uint i = tid; i < j.count; i += 64u) {
+        ulong s = j.src_word_off + (ulong)i * 3ul;
+        ulong d = j.dst_word_off + (ulong)i * 4ul;
+        dst[d + 0] = src[s + 0];
+        dst[d + 1] = src[s + 1];
+        dst[d + 2] = src[s + 2];
+        dst[d + 3] = j.fill_w;
+    }
 }
 
 // madeira-bcd typed-view-align = 4: what texture buffers made at offsets that
